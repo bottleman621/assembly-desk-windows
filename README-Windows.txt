@@ -1,0 +1,97 @@
+ASSEMBLY DESK FOR WINDOWS
+=========================
+
+Type how many of each ammo type you want. Assembly Desk clicks Assemble
+for you in Roblox's Rocket Works menu, and keeps both assembly lines busy
+without going over the 63-item queue limit.
+
+It runs only on your PC. You don't need an account.
+
+BEFORE YOU START
+  - This is a first test version. Start with one cheap item.
+  - It spends your in-game cash.
+  - Only use it if the game allows macros. Your Roblox account is at risk
+    if it doesn't.
+
+
+WHAT YOU NEED
+-------------
+  - Windows 10 or 11, 64-bit
+  - The Roblox desktop app, with the game in English
+
+
+INSTALL
+-------
+1. Right-click the zip file and choose "Extract All".
+   Don't run the app from inside the zip.
+2. Open the extracted folder. Keep all the files together.
+3. Double-click AssemblyDesk.exe.
+4. If you see "Windows protected your PC", click "More info", then
+   "Run anyway". It appears because the app has no paid certificate.
+   Only do this if you got the zip from someone you trust.
+5. If it asks for the Microsoft Visual C++ Redistributable, click Yes,
+   install it, then open AssemblyDesk.exe again.
+
+
+FIRST TEST (spends nothing)
+---------------------------
+1. In Roblox, open Rocket Works, then Assembly Control.
+2. Make the Roblox window large or full screen. The whole menu must show,
+   including its gold top border.
+3. In Assembly Desk, click "Check menu".
+4. Switch to Roblox within 6 seconds.
+5. Go back to Assembly Desk and read the message at the bottom. The queue
+   and item it found should match the game.
+
+
+PLACE AN ORDER
+--------------
+1. Type a quantity next to an item. For your first order, use 1 of
+   something cheap.
+2. Check the cost and build time on the right.
+3. Click "Start", then "Start countdown".
+4. Switch to Roblox within 6 seconds.
+5. Don't touch the mouse or keyboard while it works.
+6. If the first order worked, enter your full order.
+
+You can order several types at once, and more than 63 items. The app
+fills the queue, waits while the game builds, then adds more.
+
+
+STOP IT
+-------
+Press Esc. Any other key, a mouse click, or switching to another app also
+stops it. Items the game already accepted will still be built.
+
+
+IF SOMETHING GOES WRONG
+-----------------------
+"Couldn't detect Rocket Works"
+    Make the Roblox window bigger and show the whole menu. Turn off HDR,
+    Night light and any screen color filter.
+
+"Roblox wasn't in front"
+    Switch to Roblox before the 6-second countdown ends.
+
+"... would receive the click"
+    Another window or overlay is covering the game. Move or close it.
+
+"Can't find ..."
+    Scroll to that item's Assemble button in the game, then start again.
+    The app also stops if the price has changed.
+
+"... unverified"
+    The app couldn't tell whether some clicks counted. Check your queue
+    in the game, click "Reviewed", then add back only what is missing.
+
+The mouse moves but nothing is ordered
+    Check that you have enough game cash. If Roblox is running as
+    administrator, close it and open it normally.
+
+Still stuck? Send the message at the bottom of the app, or a screenshot,
+to the person who gave you the zip.
+
+
+REMOVE IT
+---------
+Close the app and delete the folder.
