@@ -33,14 +33,67 @@ public sealed class Reader : IDisposable
             return new LabelBox(b.Text ?? "", new Box(x0, y0, x1 - x0, y1 - y0));
         }).ToList();
 
+    private static readonly SKRectI BadgeArea = SKRectI.Create(1154, 61, 368, 50), QueueArea = SKRectI.Create(35, 990, 600, 50);
+
+    /// <summary>Ways to prepare a counter line before it is read. The first is the plain one.</summary>
+    private static readonly Func<SKBitmap, SKBitmap>[] Passes =
+    [
+        s => s.Copy(),
+        // One row less moves the text within the picture, which is often enough.
+        s => Draw(s, s.Width, s.Height - 1, -1, false),
+        s => Draw(s, s.Width * 2, s.Height * 2, 0, true),
+    ];
+
+    private static SKBitmap Draw(SKBitmap strip, int width, int height, float top, bool negative)
+    {
+        var result = new SKBitmap(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+        using var canvas = new SKCanvas(result);
+        using var image = SKImage.FromBitmap(strip);
+        // Dark letters on white, in grey.
+        using var paint = new SKPaint { ColorFilter = negative ? SKColorFilter.CreateHighContrast(true, SKHighContrastConfigInvertStyle.InvertBrightness, 0.3f) : null };
+        canvas.DrawImage(image, SKRect.Create(0, top, width, negative ? height : strip.Height), new SKSamplingOptions(SKCubicResampler.Mitchell), paint);
+        return result;
+    }
+
+    private static string? PageBadge(IReadOnlyList<LabelBox> labels) => Join(labels, 1100, 1535, 86);
+    private static string? PageQueue(IReadOnlyList<LabelBox> labels) => Join(labels, 0, 650, 1015);
+
     /// <summary>Two independent readings of the counters: the whole page and tight strips.
     /// One may be unreadable. If both can be read they must agree.</summary>
-    public Storage? Counters(SKBitmap panel, IReadOnlyList<LabelBox> labels)
+    public Reading Scan(SKBitmap panel, IReadOnlyList<LabelBox> labels)
     {
-        var page = Parse(Join(labels, 1100, 1535, 86), Join(labels, 0, 650, 1015));
-        var strips = Parse(Strip(panel, SKRectI.Create(1154, 61, 368, 50)), Strip(panel, SKRectI.Create(35, 990, 600, 50)));
-        if (page is { } a && strips is { } b && a != b) return null;
-        return page ?? strips;
+        string? top = PageBadge(labels), bottom = PageQueue(labels), badge = Strip(panel, BadgeArea, 0), queue = Strip(panel, QueueArea, 0);
+        var page = Parse(top, bottom);
+        var strips = Parse(badge, queue);
+        // A line from one reading may complete the other, because the two counts must still match.
+        var storage = page is { } a && strips is { } b && a != b ? null : page ?? strips ?? Parse(top, queue) ?? Parse(badge, bottom);
+        return new Reading { Badge = badge ?? top, Queue = queue ?? bottom, Storage = storage };
+    }
+
+    /// <summary>Other ways of reading the same picture, until one gives counters that <paramref name="accept"/> takes.</summary>
+    public Storage? Reread(SKBitmap panel, IReadOnlyList<LabelBox> labels, Func<Storage, bool> accept)
+    {
+        List<string?> badges = [PageBadge(labels)], queues = [PageQueue(labels)];
+        for (var pass = 0; pass < Passes.Length; pass++)
+        {
+            badges.Add(Strip(panel, BadgeArea, pass));
+            queues.Add(Strip(panel, QueueArea, pass));
+            foreach (var badge in badges)
+                foreach (var queue in queues)
+                    if (Parse(badge, queue) is { } found && accept(found)) return found;
+        }
+        return null;
+    }
+
+    /// <summary>True if at least two ways of reading the badge give these counters and none gives others. A digit
+    /// misread in one picture is unlikely to come out the same in pictures prepared in other ways.
+    /// Single readings often miss the slash or the infinity sign, which says nothing about the digits.</summary>
+    public bool Agree(SKBitmap panel, IReadOnlyList<LabelBox> labels, Storage storage)
+    {
+        var queue = new[] { PageQueue(labels), Strip(panel, QueueArea, 0) };
+        var found = Enumerable.Range(0, Passes.Length).Select(pass => Strip(panel, BadgeArea, pass)).Prepend(PageBadge(labels))
+            .Select(badge => queue.Select(q => Parse(badge, q)).FirstOrDefault(s => s != null)).OfType<Storage>().ToList();
+        return found.Count >= 2 && found.All(s => s == storage);
     }
 
     private static Storage? Parse(string? header, string? footer) =>
@@ -53,11 +106,11 @@ public sealed class Reader : IDisposable
         return parts.Count == 0 ? null : string.Join(" ", parts);
     }
 
-    private string? Strip(SKBitmap panel, SKRectI rect)
+    private string? Strip(SKBitmap panel, SKRectI rect, int pass)
     {
         using var crop = new SKBitmap();
         if (!panel.ExtractSubset(crop, rect)) return null;
-        using var copy = crop.Copy();
+        using var copy = Passes[pass](crop);
         // The detector can split one line at a gap. Rejoin in reading order.
         var parts = Read(copy, Line).OrderBy(l => l.Box.X).Select(l => l.Text).ToList();
         return parts.Count == 0 ? null : string.Join(" ", parts);

@@ -30,8 +30,39 @@ public sealed record Request(Ammo Item, int Count)
     }
 }
 
-/// <summary>A deliberate stop with a message for the user.</summary>
-public sealed class Halt(string reason) : Exception(reason);
+/// <summary>The order in which items are made. Holds item ids.</summary>
+public sealed class Sequence
+{
+    private readonly List<string> ids = [];
+    public IReadOnlyList<string> Ids => ids;
+
+    private static bool Wanted(IReadOnlyDictionary<string, string> amounts, string id) => Request.Parse(amounts.GetValueOrDefault(id)) != 0;
+
+    /// <summary>New items go last. Clearing a quantity to retype it keeps the item's place.</summary>
+    public void Update(IReadOnlyDictionary<string, string> amounts, IEnumerable<Ammo> items) =>
+        ids.AddRange(items.Select(i => i.Id).Where(id => !ids.Contains(id) && Wanted(amounts, id)).ToList());
+
+    public void Remove(string id) => ids.Remove(id);
+    public void Clear() => ids.Clear();
+    /// <summary>Forget items that are no longer part of the order.</summary>
+    public void Trim(IReadOnlyDictionary<string, string> amounts) => ids.RemoveAll(id => !Wanted(amounts, id));
+
+    /// <summary>A scanned extra always comes first, because its button must be visible at Start.</summary>
+    public List<Ammo> Sorted(IEnumerable<Ammo> items) => items
+        .OrderBy(i => i.VisibleOnly ? -1 : ids.IndexOf(i.Id) is var n && n >= 0 ? n : ids.Count).ToList();
+
+    /// <summary>Swap an item with its neighbor in the visible list.</summary>
+    public void Move(IReadOnlyList<Ammo> visible, int index, int step)
+    {
+        var to = index + step;
+        if (index < 0 || index >= visible.Count || to < 0 || to >= visible.Count || visible[index].VisibleOnly || visible[to].VisibleOnly) return;
+        var shown = visible.Select(i => i.Id).ToList();
+        (shown[index], shown[to]) = (shown[to], shown[index]);
+        var rest = ids.Where(id => !shown.Contains(id)).ToList();
+        ids.Clear();
+        ids.AddRange(shown.Concat(rest));
+    }
+}
 
 public static class Catalog
 {

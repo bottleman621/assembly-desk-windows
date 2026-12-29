@@ -13,6 +13,8 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
     private readonly Reader reader;
     private readonly Func<bool> cancelled;
     private readonly UserInput input = new();
+    /// <summary>The last look. Its picture lives until the next one.</summary>
+    private Menu? shown;
     private nint window;
     private Client client;
     private int startKeys, frameMouse;
@@ -27,6 +29,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
     public void Dispose()
     {
         Native.timeEndPeriod(1);
+        shown?.Panel?.Dispose();
         input.Dispose();
     }
 
@@ -57,7 +60,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         var end = Stopwatch.GetTimestamp() + (long)(seconds * Stopwatch.Frequency);
         while (Stopwatch.GetTimestamp() < end)
         {
-            if (cancelled()) throw new Halt("Countdown stopped.");
+            if (cancelled()) throw new Halt("Countdown stopped.", Cause.User);
             Thread.Sleep(30);
         }
     }
@@ -71,7 +74,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         var front = "";
         for (var i = 0; i < 32; i++)
         {
-            if (cancelled()) throw new Halt("Stopped before the first screen check.");
+            if (cancelled()) throw new Halt("Stopped before the first screen check.", Cause.User);
             var hwnd = Native.GetForegroundWindow();
             front = ForegroundName(hwnd);
             var now = RobloxInFront ? Measure(hwnd) : null;
@@ -79,9 +82,9 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
             if (stable >= 3 && now is { } c)
             {
                 var d = Desktop();
-                if (c.W < 500 || c.H < 360) throw new Halt("The Roblox window is too small. Make it larger and retry.");
+                if (c.W < 500 || c.H < 360) throw new Halt("The Roblox window is too small. Make it larger and retry.", Cause.Window);
                 if (c.X < d.X || c.Y < d.Y || c.X + c.W > d.X + d.W || c.Y + c.H > d.Y + d.H)
-                    throw new Halt("Part of the Roblox window is off the screen. Move it fully into view and retry.");
+                    throw new Halt("Part of the Roblox window is off the screen. Move it fully into view and retry.", Cause.Window);
                 (window, client, startKeys, frameMouse) = (hwnd, c, input.Keys, input.Mouse);
                 return;
             }
@@ -90,27 +93,27 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         }
         throw new Halt(front.StartsWith("RobloxPlayer", StringComparison.OrdinalIgnoreCase)
             ? "Roblox is active but its window keeps changing. Let it settle and retry."
-            : $"Roblox wasn’t in front{(front == "" ? "" : $" ({front} was)")}. Switch to Roblox during the countdown and keep Assembly Control open.");
+            : $"Roblox wasn’t in front{(front == "" ? "" : $" ({front} was)")}. Switch to Roblox during the countdown and keep Assembly Control open.", Cause.Focus);
     }
 
     private void Check()
     {
-        if (cancelled()) throw new Halt("Stopped by user.");
-        if (input.Keys != startKeys) throw new Halt("Stopped by keyboard input.");
-        if (!Native.GetCursorPos(out var c)) throw new Halt("Couldn’t read the pointer position. Unlock the screen and retry.");
-        if (c.X is >= 0 and < 14 && c.Y is >= 0 and < 14) throw new Halt("Stopped by moving the pointer to the corner.");
-        if (Native.GetForegroundWindow() != window) throw new Halt("Roblox lost focus. Bring it to the front before continuing.");
-        if (Measure(window) != client) throw new Halt("Roblox moved or resized. Keep the game window still and retry.");
+        if (cancelled()) throw new Halt("Stopped by user.", Cause.User);
+        if (input.Keys != startKeys) throw new Halt("Stopped by keyboard input.", Cause.Input);
+        if (!Native.GetCursorPos(out var c)) throw new Halt("Couldn’t read the pointer position. Unlock the screen and retry.", Cause.Capture);
+        if (c.X is >= 0 and < 14 && c.Y is >= 0 and < 14) throw new Halt("Stopped by moving the pointer to the corner.", Cause.User);
+        if (Native.GetForegroundWindow() != window) throw new Halt("Roblox lost focus. Bring it to the front before continuing.", Cause.Focus);
+        if (Measure(window) != client) throw new Halt("Roblox moved or resized. Keep the game window still and retry.", Cause.Window);
     }
 
     private void VerifyMouse()
     {
-        if (input.Mouse != frameMouse) throw new Halt("The mouse or scroll wheel was used. Check the menu before continuing.");
+        if (input.Mouse != frameMouse) throw new Halt("The mouse or scroll wheel was used. Check the menu before continuing.", Cause.Input);
     }
 
     private Native.POINT Place(Pt p)
     {
-        if (p.X is < 0 or >= 1 || p.Y is < 0 or >= 1) throw new Halt("No verified on-screen target.");
+        if (p.X is < 0 or >= 1 || p.Y is < 0 or >= 1) throw new Halt("No verified on-screen target.", Cause.Button);
         return new Native.POINT { X = client.X + (int)(p.X * client.W), Y = client.Y + (int)(p.Y * client.H) };
     }
 
@@ -119,7 +122,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         var hit = Native.GetAncestor(Native.WindowFromPoint(p), 2);
         if (hit == window) return;
         var name = ForegroundName(hit);
-        throw new Halt($"{(name == "" ? "Another window" : name)} would receive the click. Move it away from the game and retry.");
+        throw new Halt($"{(name == "" ? "Another window" : name)} would receive the click. Move it away from the game and retry.", Cause.Covered);
     }
 
     public void VerifyRecipient(Pt point)
@@ -140,18 +143,43 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         }
     }
 
+    public double Now => Stopwatch.GetTimestamp() / (double)Stopwatch.Frequency;
+
+    /// <summary>A failed capture or an unreadable picture doesn't end the run. The caller keeps its
+    /// own count until the menu is back. Anything the user does still stops it.</summary>
     public Menu? Inspect()
     {
         Check();
         frameMouse = input.Mouse;
-        using var frame = Capture();
-        Menu? menu;
-        try { menu = Menu.Locate(frame, reader); }
-        catch (Halt) { menu = null; }
-        Check();
-        VerifyMouse();
-        return menu;
+        SKBitmap? frame = null;
+        Menu menu;
+        try
+        {
+            frame = Capture();
+            menu = Menu.Locate(frame, reader);
+            frame.Dispose();
+        }
+        catch (Halt e)
+        {
+            // Without a picture there was nothing to look at. With one, no menu was found in it.
+            menu = frame == null ? Menu.Missing(null, e.Message) : Menu.Missing(frame, lost: Menu.Disconnected(reader.Labels(frame)));
+        }
+        try
+        {
+            Check();
+            VerifyMouse();
+        }
+        catch
+        {
+            menu.Panel?.Dispose();
+            throw;
+        }
+        shown?.Panel?.Dispose();
+        return shown = menu;
     }
+
+    public Storage? Reread(Menu menu, Func<Storage, bool> accept) => menu.Panel == null ? null : reader.Reread(menu.Panel, menu.Labels, accept);
+    public bool Agree(Menu menu, Storage storage) => menu.Panel != null && reader.Agree(menu.Panel, menu.Labels, storage);
 
     // Only the Roblox client area is copied, and the picture never leaves memory.
     private SKBitmap Capture()
@@ -166,10 +194,10 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
                 Size = (uint)sizeof(Native.BITMAPINFOHEADER), Width = client.W, Height = -client.H, Planes = 1, BitCount = 32,
             };
             dib = Native.CreateDIBSection(memory, &info, 0, out var bits, 0, 0);
-            if (dib == 0 || bits == 0) throw new Halt("Couldn’t prepare a screen picture.");
+            if (dib == 0 || bits == 0) throw new Halt("Couldn’t prepare a screen picture.", Cause.Capture);
             old = Native.SelectObject(memory, dib);
             if (!Native.BitBlt(memory, 0, 0, client.W, client.H, screen, client.X, client.Y, 0x00CC0020))
-                throw new Halt("Couldn’t read the screen. Unlock it and retry.");
+                throw new Halt("Couldn’t read the screen. Unlock it and retry.", Cause.Capture);
             Native.GdiFlush();
             var bitmap = new SKBitmap(new SKImageInfo(client.W, client.H, SKColorType.Bgra8888, SKAlphaType.Opaque));
             for (var y = 0; y < client.H; y++)
@@ -189,7 +217,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
     {
         var e = new Native.INPUT { Type = 0, Mouse = new Native.MOUSEINPUT { Dx = dx, Dy = dy, Data = unchecked((uint)data), Flags = flags } };
         if (Native.SendInput(1, &e, sizeof(Native.INPUT)) != 1)
-            throw new Halt("Windows blocked the mouse input. If Roblox runs as administrator, start it normally.");
+            throw new Halt("Windows blocked the mouse input. If Roblox runs as administrator, start it normally.", Cause.Input);
     }
 
     private static void Move(Native.POINT p)
@@ -215,7 +243,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         Move(here);
         Wait(0.06);
         VerifyTarget(here);
-        if (!Near(here)) throw new Halt("The pointer moved away from the target.");
+        if (!Near(here)) throw new Halt("The pointer moved away from the target.", Cause.Input);
         return here;
     }
 
@@ -232,7 +260,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
             Check();
             VerifyMouse();
             VerifyTarget(here);
-            if (!Near(here)) throw new Halt("The pointer moved away from the target.");
+            if (!Near(here)) throw new Halt("The pointer moved away from the target.", Cause.Input);
             Send(0x0002);
             try { Thread.Sleep(hold); }
             finally { Send(0x0004); }

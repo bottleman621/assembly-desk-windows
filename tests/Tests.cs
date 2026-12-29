@@ -4,18 +4,31 @@ using Menu = AssemblyDesk.Menu;
 using Avalonia.Headless;
 using SkiaSharp;
 
-// Tests [frames-folder] [screenshot-folder]
+// Tests [frames-folder] [screenshot-folder], or Tests stress [seed]
 // The frames come from Tools/ExportFrames.swift. No screen or input code runs.
 var failures = new List<string>();
 void Check(bool ok, string what) { if (!ok) failures.Add(what); }
 
+if (args is ["stress", ..])
+{
+    StressTest.Stress.Run(Check, args.Length > 1 ? int.Parse(args[1]) : 1);
+    return Done();
+}
 Simulation.Run(Check);
 Console.WriteLine("Simulation done");
+Runs.Run(Check);
+Pictures.Run(Path.Combine(AppContext.BaseDirectory, "Pictures"), Check);
+StressTest.Stress.Run(Check);
 if (args.Length > 1) Interface.Run(args[1], Check);
 if (args.Length > 0) Frames.Run(args[0], Check);
-foreach (var f in failures) Console.WriteLine("FAIL " + f);
-Console.WriteLine(failures.Count == 0 ? "All tests passed." : $"{failures.Count} failed.");
-return failures.Count == 0 ? 0 : 1;
+return Done();
+
+int Done()
+{
+    foreach (var f in failures) Console.WriteLine("FAIL " + f);
+    Console.WriteLine(failures.Count == 0 ? "All tests passed." : $"{failures.Count} failed.");
+    return failures.Count == 0 ? 0 : 1;
+}
 
 enum Mode
 {
@@ -30,10 +43,13 @@ sealed class SimulatedMenu(int pending, Mode mode = Mode.Normal) : IMenuDriver
     public readonly List<Ammo> Sent = [];
     public readonly List<int> Bursts = [];
     public bool WentIdle, OverCapacity, WrongTarget;
+    public double Now { get; private set; }
+    private double pause;
 
     public Menu? Inspect()
     {
         Frames++;
+        Now += 0.5;
         if (mode == Mode.MissingMenu) return null;
         LabelBox L(string s, double x, double y) => new(s, new Box(x - 50, y - 10, 100, 20));
         var labels = new List<LabelBox> { L("Rocket Works / Assembly Control", 397, 76), L("Attack Missiles", 301, 289), L("Defense Rockets", 830, 289) };
@@ -49,6 +65,7 @@ sealed class SimulatedMenu(int pending, Mode mode = Mode.Normal) : IMenuDriver
     public void Click(Pt point)
     {
         if (point == Menu.Normalize(830, 289)) { TabClicks++; Item = Catalog.Items.First(i => i.Name == "Ground Interceptor"); }
+        else if (point == Menu.Normalize(301, 289)) { TabClicks++; Item = Catalog.Items.First(i => i.Name == "Hydra 70"); }
         else if (point == Menu.Normalize(248, 375)) TabClicks++;
         else WrongTarget = true;
     }
@@ -77,11 +94,16 @@ sealed class SimulatedMenu(int pending, Mode mode = Mode.Normal) : IMenuDriver
     }
 
     public void Scroll(int lines, Pt point) { }
-    private void CompleteTwo() { Pending -= 2; Stored += 2; }
+    private void CompleteTwo() { var done = Math.Min(2, Pending); Pending -= done; Stored += done; }
+    public bool Agree(Menu menu, Storage storage) => storage == new Storage(Stored, Pending);
 
     public void Wait(double seconds)
     {
         if (mode == Mode.CancelAfterClick && Sent.Count > 0) throw new Halt("Cancelled");
+        Now += seconds;
+        pause += seconds;
+        // The lines also build while skipped clicks are being checked.
+        if (mode == Mode.DropsClicks && pause >= 1) { CompleteTwo(); pause = 0; }
         if (seconds < 0.5) return;
         FullWaits++;
         if (mode == Mode.CancelWhileFull) throw new Halt("Cancelled");
@@ -108,7 +130,7 @@ static class Simulation
             a.Run(orders);
             var name = $"{mode} from {first}: ";
             check(d.Sent.SequenceEqual(expected) && d.TabClicks == 1 && !d.WrongTarget, name + "requests");
-            check(!d.OverCapacity && !d.WentIdle && d.FullWaits > 0, name + "queue use");
+            check(!d.OverCapacity && (mode == Mode.DropsClicks || !d.WentIdle && d.FullWaits > 0), name + "queue use");
             check(d.Stored + d.Pending == 52_092 + first + 130, name + "stock");
             check(a.Confirmed == 130 && a.Remaining.Count == 0 && a.Unverified == null && a.UnverifiedCount == 0, name + "result");
             check(Math.Abs(a.SecondsLeft!.Value - d.Pending * 1.1) < 0.001, name + "time left");
@@ -127,7 +149,34 @@ static class Simulation
             check(a.UnverifiedCount == held && a.Unverified == (held > 0 ? rocket : null), $"{mode} unverified");
             check(a.Remaining[rocket.Id] == (86 - held - done).ToString() && a.Remaining[defense.Id] == "44", $"{mode} remaining");
         }
+        var sequence = new Sequence();
+        var amounts = new Dictionary<string, string> { [defense.Id] = "44" };
+        sequence.Update(amounts, Catalog.Items);
+        amounts[rocket.Id] = "86";
+        sequence.Update(amounts, Catalog.Items);
+        List<Ammo> Planned() => Request.Plan(amounts, sequence.Sorted(Catalog.Items))!.Select(r => r.Item).ToList();
+        check(Planned().SequenceEqual([defense, rocket]), "items follow the order they were added");
+        var swapped = new SimulatedMenu(0);
+        new Assembly(swapped).Run(Request.Plan(amounts, sequence.Sorted(Catalog.Items))!);
+        check(swapped.Sent.SequenceEqual(Enumerable.Repeat(defense, 44).Concat(Enumerable.Repeat(rocket, 86))), "reversed order");
+        sequence.Move(Planned(), 0, 1);
+        check(Planned().SequenceEqual([rocket, defense]), "move down");
+        sequence.Move(Planned(), 1, -1);
+        check(Planned().SequenceEqual([defense, rocket]), "move up");
+        sequence.Move(Planned(), 0, -1);
+        amounts[defense.Id] = "";
+        sequence.Update(amounts, Catalog.Items);
+        amounts[defense.Id] = "5";
+        sequence.Update(amounts, Catalog.Items);
+        check(Planned().SequenceEqual([defense, rocket]), "retyping keeps the place");
+        sequence.Trim(new Dictionary<string, string> { [rocket.Id] = "3" });
+        check(sequence.Ids.SequenceEqual([rocket.Id]), "trim");
         var sample = new Ammo("On screen", "SAMPLE-42", 12300, 0);
+        amounts[sample.Id] = "1";
+        sequence.Update(amounts, Catalog.Items.Prepend(sample));
+        sequence.Move([sample, rocket], 0, 1);
+        sequence.Move([sample, rocket], 1, -1);
+        check(sequence.Sorted(Catalog.Items.Prepend(sample)).Take(2).SequenceEqual([sample, rocket]), "extra stays first");
         var scan = new SimulatedMenu(62) { Item = sample };
         var look = new Assembly(scan);
         look.Check();
@@ -139,6 +188,148 @@ static class Simulation
         check(Storage.Parse("STORAGE 52098 / ∞ (+1)", "ASSEMBLY QUEUE / BUILDING - 9 MORE QUEUED") == null, "dropped digit");
         check(Storage.Parse("STORAGE 52097 (+1)", "ASSEMBLY QUEUE / BUILDING") == null, "missing slash");
         check(System.Runtime.InteropServices.Marshal.SizeOf<Native.INPUT>() == 40 && System.Runtime.InteropServices.Marshal.SizeOf<Native.BITMAPINFOHEADER>() == 40, "native layout");
+    }
+}
+
+/// <summary>The run history, its explanations and the report.</summary>
+static class Runs
+{
+    /// <summary>One order that loses the server and one that finishes.</summary>
+    public static (RunRecord Lost, RunRecord Done) Fill(RunStore store)
+    {
+        RunRecord Play(DateTime date, StressTest.Trouble trouble)
+        {
+            List<Request> order = [new(Catalog.Items.First(i => i.Name == "AMRAAM-ER"), 200), new(Catalog.Items[0], 90)];
+            var game = new StressTest.Game(trouble, 67_000, [], 5, "Rockets", 90_000);
+            var recorder = new Recorder(store, false, order, () => game.Now, date);
+            var engine = new Assembly(game) { Observer = recorder };
+            var (cause, message) = (Cause.Finished, "Confirmed 290 requests.");
+            try { engine.Run(order); } catch (Halt h) { (cause, message) = (h.Cause, h.Message); }
+            recorder.End(cause, engine.Stage, message);
+            return recorder.Run;
+        }
+        var done = Play(new DateTime(2026, 12, 28, 20, 0, 0), new() { Dark = [new(60, 90)], Skips = n => n % 40 == 7 });
+        var lost = Play(new DateTime(2026, 12, 28, 21, 30, 0), new() { Drop = 100 });
+        return (lost, done);
+    }
+
+    public static void Run(Action<bool, string> check)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "assembly-desk-test-" + Guid.NewGuid().ToString("N"));
+        var store = new RunStore(folder);
+        try
+        {
+            var (lost, done) = Fill(store);
+            var loaded = store.Load();
+            check(loaded.Select(r => r.Id).SequenceEqual([lost.Id, done.Id]) && loaded[0].Events.SequenceEqual(lost.Events) && loaded[0].Cause == Cause.Connection, "saved runs");
+            check(done is { Cause: Cause.Finished, Accepted: 290 } && done.Clicks >= 290 && done.OwnSeconds > 20, $"finished run: {Diagnosis.Totals(done)}");
+            check(lost.Clicks - lost.Accepted <= Assembly.Capacity && lost.LastNumbers != null && Diagnosis.Explain(lost).Advice.Contains(lost.LastNumbers), $"lost run: {Diagnosis.Report(lost)}");
+            check(lost.Events.Any(e => e.Text.Contains("IDLE with items still waiting")), "no sign of the frozen queue");
+            foreach (var cause in Enum.GetValues<Cause>())
+                check(Diagnosis.Explain(new RunRecord { Cause = cause, CheckOnly = cause == Cause.Menu }) is { Title.Length: > 5, Advice.Length: > 5 }, $"{cause} has no explanation");
+            check(Diagnosis.Clean("Read “STORAGE 12 / 00 (+4) SomePlayer: hi there” and “ASSEMBLY QUEUE / IDLE”.") == "Read “STORAGE 12 / 00 (+4) …: … …” and “ASSEMBLY QUEUE / IDLE”.", "a name stays in the report");
+
+            // Pictures: kept for a stop, never more than allowed, and a disposed one does no harm.
+            var time = 0.0;
+            var recorder = new Recorder(store, true, [], () => time, new DateTime(2026, 12, 28, 22, 0, 0));
+            for (var n = 0; n < 60; n++)
+            {
+                using var panel = new SKBitmap(40, 30);
+                time += 100;
+                for (var k = 0; k < 4; k++) recorder.Look(Menu.Missing(panel), new Reading(), 3, false);
+                recorder.Look(new Menu([], new Storage(1, 0)), new Reading { Menu = true, Storage = new Storage(1, 0) }, 0, true);
+            }
+            check(Directory.GetFiles(store.FolderOf(recorder.Run.Id), "*.png").Length == Recorder.MostPictures, "number of pictures");
+            var gone = new SKBitmap(40, 30);
+            recorder.Look(Menu.Missing(gone), new Reading(), 3, false);
+            gone.Dispose();
+            recorder.End(Cause.Focus, "x", "y");
+            for (var n = 0; n < 5000; n++) recorder.Note(NoteKind.Doubted, $"{n}");
+            check(recorder.Run.Events.Count <= Recorder.MostEvents && recorder.Run.Dropped > 0 && recorder.Run.Events[^1].Text == "4999", "long run");
+
+            // Only the newest runs stay, and nothing else in the folder is touched.
+            Directory.CreateDirectory(Path.Combine(folder, "mine"));
+            for (var n = 0; n < 25; n++) _ = new Recorder(store, true, [], () => 0, new DateTime(2027, 1, 1, 0, 0, n));
+            check(store.Load().Count == RunStore.Most && Directory.Exists(Path.Combine(folder, "mine")), "trimmed history");
+            File.WriteAllText(Path.Combine(store.FolderOf(store.Load()[0].Id), "run.json"), "{broken");
+            check(store.Load().Count == RunStore.Most - 1, "broken record");
+        }
+        finally { Directory.Delete(folder, true); }
+        Console.WriteLine("Runs done");
+    }
+}
+
+/// <summary>Real pictures of the menu during a sale and on the night the connection was lost, and made-up labels.</summary>
+static class Pictures
+{
+    public static void Run(string folder, Action<bool, string> check)
+    {
+        using var reader = new Reader();
+        SKBitmap Load(string name)
+        {
+            using var raw = SKBitmap.Decode(Path.Combine(folder, name + ".png"));
+            return raw.Copy(SKColorType.Bgra8888);
+        }
+        // The GBI button in "while building" is cut off at the bottom edge, so it must not be clicked there.
+        foreach (var (name, item, from, to) in new[]
+        {
+            ("sale-one-line", "Tamir", 815, 910), ("sale-two-lines", "IRIS-T SLM Missile", 777, 873), ("sale-while-building", "Stunner Missile", 352, 434),
+            ("sale-cruise-tab", "Tomahawk", 886, 972), ("normal", "AMRAAM-ER", 814, 914),
+        })
+        {
+            using var picture = Load(name);
+            var labels = reader.Labels(picture);
+            var menu = Menu.Read(picture, labels, reader);
+            var hits = Catalog.Items.Where(i => menu.Button(i) != null).ToList();
+            check(menu.Recognized && hits is [var hit] && hit.Name == item, $"{name}: expected {item}, found {string.Join(", ", hits.Select(h => h.Name))} in {string.Join(" | ", labels.Where(l => l.Box.X > 1020).Select(l => l.Text))}");
+            foreach (var h in hits) check(((menu.Button(h)!.Value.Y - menu.Area.Y) / menu.Area.H * 1150) is var y && y > from && y < to, $"{name}: click at {y}");
+            check(menu.Storage is { } s && reader.Agree(picture, labels, s), $"{name}: counters {menu.Reading}");
+            check(!Menu.Disconnected(labels) && !menu.Reading.Frozen, $"{name} passed for a lost connection");
+        }
+        using (var frozen = Load("frozen"))
+        {
+            var labels = reader.Labels(frozen);
+            var menu = Menu.Read(frozen, labels, reader);
+            check(menu.Reading.Frozen && !Menu.Disconnected(labels), $"frozen queue: {menu.Reading}");
+            check(reader.Reread(frozen, labels, _ => true) == null, "frozen queue read as good counters");
+        }
+        using (var message = Load("disconnected"))
+        {
+            check(Menu.Disconnected(reader.Labels(message)), $"Disconnected message: {string.Join(" | ", reader.Labels(message).Select(l => l.Text))}");
+            // Common window sizes.
+            foreach (var (w, h) in new[] { (1920, 1080), (1366, 768), (2560, 1440) })
+            {
+                using var small = message.Resize(new SKImageInfo(w, h, SKColorType.Bgra8888, SKAlphaType.Opaque), new SKSamplingOptions(SKCubicResampler.Mitchell));
+                check(Menu.Disconnected(reader.Labels(small)), $"Disconnected message at {w}x{h}: {string.Join(" | ", reader.Labels(small).Select(l => l.Text))}");
+            }
+        }
+
+        static Ammo Named(string name) => Catalog.Items.First(i => i.Name == name);
+        static Menu Made(params (string Text, double Y)[] lines) => new(lines.Select(l => new LabelBox(l.Text, new Box(1212, l.Y - 10, 200, 20))).ToList(), null);
+        Ammo amraam = Named("AMRAAM-ER"), cruise = Named("Supersonic Cruise"), radiation = Named("Anti-Radiation Missile");
+        (Ammo Item, (string, double)[] Lines)[] good =
+        [
+            (amraam, [("ASSEMBLE AMRAAM-ER / $3,100", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / $1,550 -50%", 800)]),
+            (amraam, [("ASSEMBLE AMRAAM-ER / $1,550-50%", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / $2,330 –25%", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER | $3.100", 800)]),
+            (cruise, [("ASSEMBLE SUPERSONIC CRUISE / $112,500", 800), ("-50%", 822)]), (cruise, [("ASSEMBLE SUPERSONIC CRUISE / $112,500 -50%", 800)]),
+            (radiation, [("ASSEMBLE ANTI-RADIATION MISSILE /", 800), ("$26,250", 822)]), (radiation, [("ASSEMBLE ANTI-RADIATION MISSILE /", 800), ("$13,130 -50%", 822)]),
+            (radiation, [("ASSEMBLE ANTI-RADIATION MISSILE /", 800), ("$13,130", 822), ("-50%", 834)]),
+        ];
+        foreach (var (item, lines) in good)
+        {
+            check(Catalog.Items.Where(i => Made(lines).Button(i) != null).SequenceEqual([item]), $"not accepted: {lines[0]}");
+            check(Made(lines).OtherPrice(item) == null, $"called a wrong price: {lines[0]}");
+        }
+        (Ammo Item, (string, double)[] Lines)[] bad =
+        [
+            (amraam, [("ASSEMBLE AMRAAM-ER / $1,550", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / $3,100 -50%", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / $4,650 +50%", 800)]),
+            (amraam, [("ASSEMBLE AMRAAM-ER / $4,650", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / $4,650 50%", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / $1,850 -50%", 800)]),
+            (amraam, [("ASSEMBLE AMRAAM-ER / $155050%", 800)]), (amraam, [("ASSEMBLE AMRAAM-ER / -50%", 800)]), (amraam, [("ASSEMBLE AMRAAM / $1,550 -50%", 800)]),
+            (cruise, [("ASSEMBLE SUPERSONIC CRUISE / $112,500", 940), ("-50%", 962)]),
+        ];
+        foreach (var (item, lines) in bad) check(Made(lines).Button(item) == null, $"accepted: {lines[0]}");
+        check(Made(("ASSEMBLE AMRAAM-ER / $4,650", 800)).OtherPrice(amraam) == 4650, "didn't report the higher price");
+        Console.WriteLine("Pictures done");
     }
 }
 
@@ -230,25 +421,35 @@ static class Interface
     {
         Directory.CreateDirectory(output);
         AppBuilder.Configure<DeskApp>().UseSkia().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).WithInterFont().SetupWithoutStarting();
-        var planner = new Planner();
+        var folder = Path.Combine(Path.GetTempPath(), "assembly-desk-test-" + Guid.NewGuid().ToString("N"));
+        var store = new RunStore(folder);
+        var planner = new Planner(store);
         var window = new PlannerWindow(planner);
         window.Show();
-        void Shot(string name)
+        void Shot(string name, Avalonia.Controls.TopLevel? from = null)
         {
             Avalonia.Threading.Dispatcher.UIThread.RunJobs();
             AvaloniaHeadlessPlatform.ForceRenderTimerTick();
-            window.CaptureRenderedFrame()!.Save(Path.Combine(output, name + ".png"), new Avalonia.Media.Imaging.PngBitmapEncoderOptions());
+            (from ?? window).CaptureRenderedFrame()!.Save(Path.Combine(output, name + ".png"), new Avalonia.Media.Imaging.PngBitmapEncoderOptions());
         }
         Shot("empty");
         planner.SetAmount(Catalog.Items[0], "86");
         planner.SetAmount(Catalog.Items[18], "44");
         check(planner is { Total: 130, Cost: 78_600, Valid: true }, "order totals");
+        planner.Move(1, -1);
+        check(planner.Order!.Select(o => o.Item).SequenceEqual([Catalog.Items[18], Catalog.Items[0]]), "order not moved");
         Shot("order");
         window.AskToStart();
         Shot("confirm");
         planner.SetAmount(Catalog.Items[1], "x");
         check(!planner.Valid, "invalid text accepted");
+        Runs.Fill(store);
+        var debug = new DebugWindow(store, false);
+        debug.Show(window);
+        Shot("debug", debug);
+        debug.Close();
         window.Close();
+        Directory.Delete(folder, true);
         Console.WriteLine("Interface done");
     }
 }

@@ -48,6 +48,7 @@ internal static unsafe partial class Native
     [LibraryImport("user32", EntryPoint = "PostThreadMessageW")] [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool PostThreadMessage(uint thread, uint msg, nint w, nint l);
     [LibraryImport("kernel32")] public static partial uint GetCurrentThreadId();
+    [LibraryImport("kernel32")] public static partial uint SetThreadExecutionState(uint flags);
     [LibraryImport("kernel32", EntryPoint = "GetModuleHandleW")] public static partial nint GetModuleHandle(nint name);
     [LibraryImport("winmm")] public static partial uint timeBeginPeriod(uint ms);
     [LibraryImport("winmm")] public static partial uint timeEndPeriod(uint ms);

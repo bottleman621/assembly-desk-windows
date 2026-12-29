@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
+  <ItemGroup><Content Include="Pictures/*.png" CopyToOutputDirectory="PreserveNewest" /></ItemGroup>
   <ItemGroup><ProjectReference Include="../src/Core/Core.csproj" />
     <ProjectReference Include="../src/App/App.csproj" />
     <PackageReference Include="Avalonia.Headless" Version="12.2.2" /></ItemGroup>

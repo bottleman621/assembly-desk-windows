@@ -31,7 +31,7 @@ public readonly partial record struct Storage(int Stored, int Pending)
     [GeneratedRegex(@"^ASSEMBLYQUEUE/?BUILDING[^A-Z0-9]{0,2}([1-9][0-9]?)MOREQUEUED$")]
     private static partial Regex Queue();
 
-    private static string Compact(string s) => string.Concat(s.ToUpperInvariant().Where(c => !char.IsWhiteSpace(c)));
+    internal static string Compact(string s) => string.Concat(s.ToUpperInvariant().Where(c => !char.IsWhiteSpace(c)));
 
     public static Storage? Parse(string header, string footer)
     {
@@ -62,6 +62,26 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
     public IReadOnlyList<LabelBox> Labels { get; } = labels;
     public Storage? Storage { get; } = storage;
     public Box Area { get; } = area ?? ReferenceArea;
+    /// <summary>The menu at its reference size, or the whole window if no menu was found. The driver that made it disposes it.</summary>
+    public SKBitmap? Panel { get; init; }
+    private Reading? reading;
+    /// <summary>What was read, for the debug page.</summary>
+    public Reading Reading { get => reading ??= new Reading { Menu = Recognized, Storage = Storage }; init => reading = value; }
+
+    /// <summary>Stands in for a menu that wasn't found.</summary>
+    public static Menu Missing(SKBitmap? picture = null, string? problem = null, bool lost = false) =>
+        new([], null) { Panel = picture, Reading = new Reading { Problem = problem, Lost = lost } };
+
+    [GeneratedRegex(@"ERRORCODE[0-9]{3}$")]
+    private static partial Regex ErrorCode();
+
+    /// <summary>Whether Roblox shows its own Disconnected message, with an error code and a button.
+    /// Each has to be a line of its own, so a chat message can't pass for it.</summary>
+    public static bool Disconnected(IReadOnlyList<LabelBox> labels)
+    {
+        var keys = labels.Select(l => l.Key).ToList();
+        return keys.Contains("DISCONNECTED") && (keys.Contains("LEAVE") || keys.Contains("RECONNECT")) && keys.Any(k => ErrorCode().IsMatch(k));
+    }
 
     public static Pt Normalize(double x, double y, Box? area = null)
     {
@@ -76,15 +96,23 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
         var found = new List<Menu>();
         foreach (var rect in PanelLocator.Candidates(screen))
         {
-            using var panel = Scaled(screen, rect);
+            var panel = Scaled(screen, rect);
             var area = new Box((double)rect.Left / screen.Width, (double)rect.Top / screen.Height,
                                (double)rect.Width / screen.Width, (double)rect.Height / screen.Height);
             var labels = reader.Labels(panel);
-            if (!new Menu(labels, null, area).Recognized) continue;
-            found.Add(new Menu(labels, reader.Counters(panel, labels), area));
+            if (!new Menu(labels, null, area).Recognized) { panel.Dispose(); continue; }
+            found.Add(Read(panel, labels, reader, area));
         }
-        return found.Count == 1 ? found[0]
-            : throw new Halt("Keep one complete Rocket Works menu visible, including its gold top border.");
+        if (found.Count == 1) return found[0];
+        foreach (var menu in found) menu.Panel?.Dispose();
+        throw new Halt("Keep one complete Rocket Works menu visible, including its gold top border.", Cause.Menu);
+    }
+
+    /// <summary>Read a menu that is already at its reference size.</summary>
+    public static Menu Read(SKBitmap panel, IReadOnlyList<LabelBox> labels, Reader reader, Box? area = null)
+    {
+        var scan = reader.Scan(panel, labels);
+        return new Menu(labels, scan.Storage, area) { Panel = panel, Reading = scan with { Menu = true } };
     }
 
     private static SKBitmap Scaled(SKBitmap screen, SKRectI rect)
@@ -158,22 +186,49 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
         }
     }
 
+    /// <summary>An Assemble button with the item's name, whatever its price. Off is the percentage in a
+    /// label like "$1,550 -50%", or 0 outside a sale. Bottom is where the lettering ends.</summary>
+    private sealed record Offer(int Price, int Off, double Bottom);
+
+    [GeneratedRegex(@"^([0-9][0-9 ]*?)(?: +([1-9][0-9]?) ?%)?$")]
+    private static partial Regex Money();
+
+    // Prices on long labels can wrap, and so can the percentage during a sale.
+    private List<Offer> Offers(Ammo item)
+    {
+        var name = LabelBox.MakeKey("Assemble " + item.Button);
+        var texts = Labels.Where(l => l.Box.X > 1020 && l.Box.MaxX < 1615 && l.Box.MaxY < 970).ToList();
+        double minY = item.Group == "Defense" ? 359 : 435;
+        var found = new List<Offer>();
+        foreach (var line in texts)
+        {
+            if (line.Box.MidY <= minY || line.Box.MidY >= 950 || Math.Abs(line.Box.MidX - 1312) >= 100 || !line.Key.StartsWith(name, StringComparison.Ordinal)) continue;
+            var rest = texts.Where(l => l.Box != line.Box && l.Box.MidY - line.Box.MidY is >= -6 and <= 36 &&
+                (l.Text.StartsWith('$') || l.Text.EndsWith('%'))).OrderBy(l => l.Box.MidY).ToList();
+            if (rest.Any(l => l.Box.MidY >= 958)) continue;
+            var parts = string.Join(" ", rest.Prepend(line).Select(l => l.Text)).Split('$');
+            if (parts.Length != 2 || LabelBox.MakeKey(parts[0]) != name) continue;
+            // Keep a gap between the price and the percentage, but none within the price.
+            var money = string.Concat(parts[1].Select(c => char.IsLetterOrDigit(c) || c is '%' or '+' ? c.ToString()
+                : char.IsWhiteSpace(c) || "-–—−".Contains(c) ? " " : "")).Trim();
+            var match = Money().Match(money);
+            if (!match.Success || !int.TryParse(match.Groups[1].Value.Replace(" ", ""), out var price)) continue;
+            found.Add(new Offer(price, match.Groups[2].Success ? int.Parse(match.Groups[2].Value) : 0, rest.Prepend(line).Max(l => l.Box.MaxY)));
+        }
+        return found;
+    }
+
+    /// <summary>The recorded price, or less by the percentage on the button. The game rounds sale prices to $10.</summary>
+    private static bool Fair(Offer offer, Ammo item) => offer.Off == 0 ? offer.Price == item.Price
+        : offer.Price < item.Price && Math.Abs(offer.Price * 100L - item.Price * (100L - offer.Off)) <= 1000;
+
     public Pt? Button(Ammo item)
     {
-        // Use the complete button name and price. Prices on long labels can wrap.
-        var name = LabelBox.MakeKey("Assemble " + item.Button);
-        var price = "$" + item.Price;
-        var texts = Labels.Where(l => l.Box.X > 1020 && l.Box.MaxX < 1615 && l.Box.MaxY < 973).ToList();
-        double minY = item.Group == "Defense" ? 359 : 435;
-        bool Below(LabelBox money, LabelBox line) => money.Key == price && money.Box.MidY - line.Box.MidY is >= -6 and <= 36;
-        var match = Single(texts.Where(line =>
-        {
-            if (line.Box.MidY <= minY || line.Box.MidY >= 950 || Math.Abs(line.Box.MidX - 1312) >= 100) return false;
-            return line.Key == name + price || (line.Key == name && texts.Any(m => Below(m, line) && m.Box.MidY < 958));
-        }));
-        if (match == null) return null;
+        var match = Single(Offers(item).Where(o => Fair(o, item)));
         // Stay below the lettering in case the game draws its own cursor.
-        var lowerEdge = texts.Where(m => Below(m, match)).Select(m => m.Box.MaxY).DefaultIfEmpty(match.Box.MaxY).Max();
-        return Normalize(1312, Math.Min(952, lowerEdge + 7), Area);
+        return match == null ? null : Normalize(1312, Math.Min(952, match.Bottom + 7), Area);
     }
+
+    /// <summary>The price on the item's button if it isn't one we accept.</summary>
+    public int? OtherPrice(Ammo item) => Offers(item) is [var offer] && !Fair(offer, item) ? offer.Price : null;
 }

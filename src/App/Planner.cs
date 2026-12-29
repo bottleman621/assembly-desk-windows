@@ -14,15 +14,23 @@ public sealed class Planner
     public Ammo? ExtraItem { get; private set; }
     public Ammo? ReviewItem { get; private set; }
     public int ReviewCount { get; private set; }
+    /// <summary>The last run ended by itself, so the debug page can say why.</summary>
+    public bool Stopped { get; private set; }
+    public RunStore Store { get; }
+    private readonly Sequence sequence = new();
     public event Action? Changed;
     /// <summary>Asks the window to come forward after a run.</summary>
     public event Action? Finished;
+
+    public Planner(RunStore? store = null) => Store = store ?? new RunStore(RunStore.Home);
 
     private volatile bool stop;
     private static readonly Lazy<Reader> Reader = new(() => new Reader());
 
     public IEnumerable<Ammo> Items => ExtraItem == null ? Catalog.Items : Catalog.Items.Prepend(ExtraItem);
-    public List<Request>? Order => Request.Plan(Amounts, Items);
+    public List<Request>? Order => Request.Plan(Amounts, sequence.Sorted(Items));
+    /// <summary>Everything with a quantity, in the order it will be made.</summary>
+    public List<Ammo> Selected => sequence.Sorted(Items).Where(i => Request.Parse(Amounts.GetValueOrDefault(i.Id)) != 0).ToList();
     public int Total => Order?.Sum(o => o.Count) ?? 0;
     public long Cost => Order?.Sum(o => (long)o.Count * o.Item.Price) ?? 0;
     public bool Untimed => Order?.Any(o => o.Item.Seconds == 0) ?? false;
@@ -32,6 +40,22 @@ public sealed class Planner
     {
         if (Busy || Amounts.GetValueOrDefault(item.Id, "") == text) return;
         if (text == "") Amounts.Remove(item.Id); else Amounts[item.Id] = text;
+        sequence.Update(Amounts, Items);
+        Changed?.Invoke();
+    }
+
+    public void Move(int index, int step)
+    {
+        if (Busy) return;
+        sequence.Move(Selected, index, step);
+        Changed?.Invoke();
+    }
+
+    public void Remove(Ammo item)
+    {
+        if (Busy) return;
+        Amounts.Remove(item.Id);
+        sequence.Remove(item.Id);
         Changed?.Invoke();
     }
 
@@ -39,8 +63,10 @@ public sealed class Planner
     {
         if (Busy) return;
         Amounts.Clear();
+        sequence.Clear();
         ExtraItem = null;
         Status = "";
+        Stopped = false;
         Changed?.Invoke();
     }
 
@@ -58,7 +84,7 @@ public sealed class Planner
         }
         var order = checkOnly ? [] : Order!;
         stop = false;
-        (Busy, Checking, Confirmed, SecondsLeft) = (true, checkOnly, 0, null);
+        (Busy, Checking, Confirmed, SecondsLeft, Stopped) = (true, checkOnly, 0, null, false);
         Status = "Switch to Roblox with Assembly Control open.";
         Changed?.Invoke();
         new Thread(() => Work(order, checkOnly)) { IsBackground = true, Name = "Assembly" }.Start();
@@ -75,11 +101,17 @@ public sealed class Planner
     {
         Assembly? session = null;
         var began = false;
+        var cause = Cause.Finished;
         string result;
+        var recorder = new Recorder(Store, checkOnly, order);
+        // The run needs the screen, so don't let the display sleep during a long order.
+        if (OperatingSystem.IsWindows()) Native.SetThreadExecutionState(0x80000000 | 0x1 | 0x2);
+        // Disposed at the end, because the recorder may still need the last picture.
+        GameScreen? screen = null;
         try
         {
-            using var screen = new GameScreen(Reader.Value, () => stop);
-            session = new Assembly(screen);
+            screen = new GameScreen(Reader.Value, () => stop);
+            session = new Assembly(screen) { Observer = recorder };
             session.Report = (message, count) => Post(message, count, session.SecondsLeft);
             for (var s = 6; s > 0; s--)
             {
@@ -92,27 +124,35 @@ public sealed class Planner
             {
                 began = true;
                 session.Run(order);
-                result = $"Confirmed {session.Confirmed} requests. The game finishes building in about {BuildTime.Text(session.SecondsLeft ?? 0)}.";
+                result = $"Confirmed {session.Confirmed:N0} {(session.Confirmed == 1 ? "request" : "requests")}.";
+                // Items found on screen have no known build time.
+                if (order.All(o => o.Item.Seconds > 0)) result += $" The game finishes building in about {BuildTime.Text(session.SecondsLeft ?? 0)}.";
             }
         }
         catch (Exception e)
         {
+            cause = (e as Halt)?.Cause ?? Cause.Other;
             result = e is Halt ? e.Message : $"Unexpected error. {e.GetType().Name}: {e.Message}";
             if (began && session != null)
             {
                 result = $"{session.Stage} — {result}";
                 result += session.Confirmed == 0 && session.Unverified == null ? " No orders sent."
-                    : $" {session.Confirmed} confirmed. Unsent quantities remain in your order.";
+                    : $" {session.Confirmed} confirmed.{(session.Remaining.Count == 0 ? "" : " Unsent quantities remain in your order.")}";
             }
         }
-        Dispatcher.UIThread.Post(() => Finish(result, began ? session : null, session?.ExtraItem));
+        recorder.End(cause, session?.Stage ?? "Starting", result);
+        screen?.Dispose();
+        if (OperatingSystem.IsWindows()) Native.SetThreadExecutionState(0x80000000);
+        Dispatcher.UIThread.Post(() => Finish(result, began ? session : null, session?.ExtraItem, cause));
     }
 
-    private void Finish(string result, Assembly? run, Ammo? found)
+    private void Finish(string result, Assembly? run, Ammo? found, Cause cause)
     {
+        Stopped = cause is not (Cause.Finished or Cause.User);
         if (run != null)
         {
             Amounts = new Dictionary<string, string>(run.Remaining);
+            sequence.Trim(Amounts);
             if (run.Unverified != null) (ReviewItem, ReviewCount) = (run.Unverified, run.UnverifiedCount);
         }
         (Busy, Checking, Confirmed, SecondsLeft, Status) = (false, false, 0, null, result);

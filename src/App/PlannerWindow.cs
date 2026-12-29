@@ -8,7 +8,7 @@ namespace AssemblyDesk;
 
 public sealed class PlannerWindow : Window
 {
-    private static readonly IBrush Mint = Brush.Parse("#6EE3BF"), Amber = Brush.Parse("#FFC766"), Panel = Brush.Parse("#1B2025"),
+    internal static readonly IBrush Back = Brush.Parse("#111417"), Mint = Brush.Parse("#6EE3BF"), Amber = Brush.Parse("#FFC766"), Panel = Brush.Parse("#1B2025"),
         Field = Brush.Parse("#121519"), Muted = Brush.Parse("#9AA3AB"), Ink = Brush.Parse("#111417"), Red = Brush.Parse("#C93A3A"),
         Line = Brush.Parse("#2C3238");
 
@@ -26,7 +26,7 @@ public sealed class PlannerWindow : Window
     private readonly ProgressBar progress = new() { Foreground = Mint, MinWidth = 0 };
     private readonly StackPanel totals = new() { Spacing = 8 }, running = new() { Spacing = 8 }, idle = new() { Spacing = 10 };
     private readonly Button check = Action("Check menu", Line, Brushes.White), start = Action("Start", Mint, Ink), stop = Action("Stop", Red, Brushes.White),
-        reset = Action("Reset", Line, Brushes.White), confirm = Action("Start countdown", Mint, Ink), cancel = Action("Cancel", Line, Brushes.White);
+        reset = Action("Reset", Line, Brushes.White), debug = Action("Debug", Line, Brushes.White), why = Action("See why", Line, Brushes.White), confirm = Action("Start countdown", Mint, Ink), cancel = Action("Cancel", Line, Brushes.White);
     private readonly Grid reviewBar = new() { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12 };
     private readonly Border dialog;
     private readonly ScrollViewer orderScroll;
@@ -38,13 +38,14 @@ public sealed class PlannerWindow : Window
         Title = "Assembly Desk";
         (Width, Height, MinWidth, MinHeight) = (960, 740, 800, 620);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
-        Background = Brush.Parse("#111417");
+        Background = Back;
         var version = typeof(PlannerWindow).Assembly.GetName().Version!;
 
         var title = new StackPanel { Children = { Text("Rocket Works", size: 21, weight: FontWeight.Bold), Text($"Assembly planner · Windows {version.Major}.{version.Minor}", Muted) } };
         var limit = Text($"Queue limit {Assembly.Capacity}", Amber, weight: FontWeight.Medium);
         limit.VerticalAlignment = VerticalAlignment.Center;
-        var header = Columns("*,Auto", title, limit);
+        debug.VerticalAlignment = VerticalAlignment.Center;
+        var header = Columns("*,Auto,Auto", title, limit, debug);
 
         category.Items.Add("All types");
         foreach (var g in Catalog.Items.Select(i => i.Group).Distinct()) category.Items.Add(g);
@@ -72,7 +73,7 @@ public sealed class PlannerWindow : Window
         orderPanel.Padding = new(16);
         foreach (var c in new Control[] { running, idle }) c.Margin = new(0, 12, 0, 0);
 
-        var body = new Grid { ColumnDefinitions = new("*,295"), ColumnSpacing = 14, Children = { catalogPanel, orderPanel }, Margin = new(0, 16) };
+        var body = new Grid { ColumnDefinitions = new("*,320"), ColumnSpacing = 14, Children = { catalogPanel, orderPanel }, Margin = new(0, 16) };
         Grid.SetColumn(orderPanel, 1);
 
         var done = Action("Reviewed", Line, Brushes.White);
@@ -82,7 +83,7 @@ public sealed class PlannerWindow : Window
         var footer = new StackPanel
         {
             Spacing = 7,
-            Children = { reviewBar, status, Text("Switch to Roblox during the countdown, then leave the controls alone. Press Esc or switch apps to stop.", Muted, 12) },
+            Children = { reviewBar, Columns("*,Auto", status, why), Text("Switch to Roblox during the countdown, then leave the controls alone. Press Esc or switch apps to stop.", Muted, 12) },
         };
 
         var box = new Border
@@ -104,6 +105,7 @@ public sealed class PlannerWindow : Window
         main.Margin = new(20);
         Content = new Panel { Children = { main, dialog } };
 
+        foreach (var b in new[] { debug, why }) b.Click += (_, _) => new DebugWindow(model.Store, model.Busy).Show(this);
         search.TextChanged += (_, _) => Filter();
         category.SelectionChanged += (_, _) => Filter();
         reset.Click += (_, _) => model.Reset();
@@ -162,6 +164,37 @@ public sealed class PlannerWindow : Window
         Filter();
     }
 
+    /// <summary>Items are made from top to bottom. The arrows change that.</summary>
+    private Grid OrderRow(List<Ammo> chosen, int index)
+    {
+        var item = chosen[index];
+        var count = Request.Parse(model.Amounts.GetValueOrDefault(item.Id));
+        Button Small(string text, string label, bool enabled, Action act)
+        {
+            var b = Step(text, label);
+            (b.Width, b.IsEnabled) = (24, enabled && !model.Busy);
+            ToolTip.SetTip(b, label);
+            b.Click += (_, _) => act();
+            return b;
+        }
+        var first = chosen[0].VisibleOnly ? 1 : 0;
+        var tools = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Children =
+            {
+                Small("↑", $"Make {item.Name} earlier", index > first, () => model.Move(index, -1)),
+                Small("↓", $"Make {item.Name} later", index >= first && index + 1 < chosen.Count, () => model.Move(index, 1)),
+                Small("×", $"Remove {item.Name}", true, () => model.Remove(item)),
+            },
+        };
+        var row = Columns("Auto,*,Auto,Auto", Text($"{index + 1}", Muted, 12), Text(item.Name, size: 13, weight: FontWeight.Medium),
+            count is { } n ? Text($"×{n:N0}", Mint, 13) : Text("Invalid", Amber, 13), tools);
+        row.ColumnSpacing = 6;
+        foreach (var c in row.Children) c.VerticalAlignment = VerticalAlignment.Center;
+        return row;
+    }
+
     private void Filter()
     {
         var text = search.Text ?? "";
@@ -190,10 +223,9 @@ public sealed class PlannerWindow : Window
             row.Quantity.IsEnabled = !model.Busy;
             row.Minus.IsEnabled = !model.Busy && count > 0;
             row.Plus.IsEnabled = !model.Busy && count is null or < 999_999 && !model.Busy;
-            if (count != 0)
-                order.Children.Add(Columns("*,Auto", Text(row.Item.Name, weight: FontWeight.Medium),
-                    count is { } n ? Text($"×{n:N0}", Mint) : Text("Invalid", Amber)));
         }
+        var chosen = model.Selected;
+        for (var n = 0; n < chosen.Count; n++) order.Children.Add(OrderRow(chosen, n));
         var selected = order.Children.Count > 0;
         var valid = model.Order != null;
         var ordering = model.Busy && !model.Checking;
@@ -215,16 +247,17 @@ public sealed class PlannerWindow : Window
         start.IsEnabled = model.Valid;
         reset.IsEnabled = !model.Busy && (selected || model.ExtraItem != null);
         reviewBar.IsVisible = model.ReviewItem != null;
+        why.IsVisible = model.Stopped && !model.Busy;
         review.Text = $"{model.ReviewCount} × {model.ReviewItem?.Name} unverified and excluded from retries. Check your game queue before adding any again.";
         status.Text = model.Status == "" ? "Open Rocket Works in a large or full-screen Roblox window." : model.Status;
     }
 
-    private static TextBlock Text(string text, IBrush? color = null, double size = 14, FontWeight weight = FontWeight.Normal) =>
+    internal static TextBlock Text(string text, IBrush? color = null, double size = 14, FontWeight weight = FontWeight.Normal) =>
         new() { Text = text, Foreground = color ?? Brushes.White, FontSize = size, FontWeight = weight, TextWrapping = TextWrapping.Wrap };
 
     private static TextBlock Center(TextBlock t) { t.TextAlignment = TextAlignment.Center; return t; }
 
-    private static Button Action(string text, IBrush back, IBrush fore) => new()
+    internal static Button Action(string text, IBrush back, IBrush fore) => new()
     {
         Content = text, Background = back, Foreground = fore, FontWeight = FontWeight.SemiBold, CornerRadius = new(8), Padding = new(14, 8),
         HorizontalContentAlignment = HorizontalAlignment.Center,

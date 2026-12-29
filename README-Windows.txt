@@ -8,7 +8,8 @@ without going over the 63-item queue limit.
 It runs only on your PC. You don't need an account.
 
 BEFORE YOU START
-  - This is a first test version. Start with one cheap item.
+  - This is a test version (1.8). It hasn't been tried on a Windows PC
+    yet. Start with one cheap item.
   - It spends your in-game cash.
   - Only use it if the game allows macros. Your Roblox account is at risk
     if it doesn't.
@@ -57,6 +58,9 @@ PLACE AN ORDER
 You can order several types at once, and more than 63 items. The app
 fills the queue, waits while the game builds, then adds more.
 
+Items are made from top to bottom. Use the arrows in "Your order" to
+change that. Sales are fine. The cost shown is at normal prices.
+
 
 STOP IT
 -------
@@ -66,6 +70,13 @@ stops it. Items the game already accepted will still be built.
 
 IF SOMETHING GOES WRONG
 -----------------------
+Click "See why" next to the message, or "Debug" at the top. It says what
+happened and what to do next.
+
+"Roblox lost its connection"
+    Rejoin the game. Compare storage with the last count the app shows and
+    add back what is missing. Items still in the queue may be lost.
+
 "Couldn't detect Rocket Works"
     Make the Roblox window bigger and show the whole menu. Turn off HDR,
     Night light and any screen color filter.
@@ -78,7 +89,7 @@ IF SOMETHING GOES WRONG
 
 "Can't find ..."
     Scroll to that item's Assemble button in the game, then start again.
-    The app also stops if the price has changed.
+    The app also stops if the price has changed and it isn't a sale.
 
 "... unverified"
     The app couldn't tell whether some clicks counted. Check your queue
@@ -88,10 +99,10 @@ The mouse moves but nothing is ordered
     Check that you have enough game cash. If Roblox is running as
     administrator, close it and open it normally.
 
-Still stuck? Send the message at the bottom of the app, or a screenshot,
-to the person who gave you the zip.
+Still stuck? Click "Debug", then "Copy report", and send that text to the
+person who gave you the zip.
 
 
 REMOVE IT
 ---------
-Close the app and delete the folder.
+Click "Debug", then "Delete history". Close the app and delete the folder.
