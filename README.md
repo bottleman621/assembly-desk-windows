@@ -1,5 +1,9 @@
 # Assembly Desk for Windows
 
+## [⬇ Download for Windows](https://github.com/bottleman621/assembly-desk-windows/releases/latest/download/Assembly-Desk-for-Windows.zip)
+
+Extract the zip, then open **AssemblyDesk.exe** in the folder. [Full steps](#set-up). The files listed above are the source code and don’t include the exe.
+
 Type how many of each ammo type you want. Assembly Desk opens the right tab in Roblox’s Rocket Works menu, clicks **Assemble** for you and keeps both assembly lines busy without passing the 63-item queue limit.
 
 It runs entirely on your PC, with no account and no internet connection. It spends in-game cash. Only use it if the game allows macros. It’s your Roblox account at risk.
@@ -18,7 +22,7 @@ On a Mac? Use [Assembly Desk for Mac](https://github.com/bottleman621/assembly-d
 
 ## Set up
 
-Download **Assembly-Desk-for-Windows.zip** from the [latest release](../../releases/latest).
+Download [**Assembly-Desk-for-Windows.zip**](https://github.com/bottleman621/assembly-desk-windows/releases/latest/download/Assembly-Desk-for-Windows.zip) (about 63 MB).
 
 1. Right-click the zip, choose **Extract All**, and keep every file together in the folder.
 2. Open **AssemblyDesk.exe**. If Windows shows “Windows protected your PC”, choose **More info → Run anyway**. The warning appears because the app isn’t signed with a paid certificate.
