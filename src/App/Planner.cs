@@ -11,28 +11,78 @@ public sealed class Planner
     public bool Checking { get; private set; }
     public int Confirmed { get; private set; }
     public double? SecondsLeft { get; private set; }
-    public Ammo? ExtraItem { get; private set; }
     public Ammo? ReviewItem { get; private set; }
     public int ReviewCount { get; private set; }
     /// <summary>The last run ended by itself, so the debug page can say why.</summary>
     public bool Stopped { get; private set; }
     public RunStore Store { get; }
-    private readonly Sequence sequence = new();
+    private Sequence sequence = new();
+    private readonly string file;
+    private readonly Settings settings;
+    /// <summary>The building the order is for. Each keeps its own order and its own queue limit.</summary>
+    public Factory Factory { get; private set; }
+    private readonly Dictionary<Factory, (Dictionary<string, string> Amounts, Sequence Sequence)> parked = [];
+    /// <summary>Prices last seen in the game, by item id.</summary>
+    private readonly Dictionary<string, int> prices = [];
     public event Action? Changed;
     /// <summary>Asks the window to come forward after a run.</summary>
     public event Action? Finished;
 
-    public Planner(RunStore? store = null) => Store = store ?? new RunStore(RunStore.Home);
+    public Planner(RunStore? store = null, string? file = null)
+    {
+        Store = store ?? new RunStore(RunStore.Home);
+        this.file = file ?? Settings.Home;
+        settings = Settings.Load(this.file);
+        Factory = Factory.All.FirstOrDefault(f => f.Id == settings.Factory) ?? Factory.Rocket;
+        ApplyLimit();
+    }
+
+    /// <summary>Waiting items, as the game counts them on screen.</summary>
+    public int QueueLimit => settings.Limit(Factory);
+    /// <summary>Places that the Munitions Factory adds for its own ammo.</summary>
+    public int ExtraPlaces => Factory == Factory.Rocket ? settings.Limit(Factory.Munitions) : 0;
+
+    /// <summary>The numbers on screen count what is waiting. The items being built come on top.</summary>
+    private void ApplyLimit()
+    {
+        Places.Limit = QueueLimit + Factory.Lines;
+        Places.Extra = ExtraPlaces > 0 ? ExtraPlaces + Factory.Munitions.Lines : 0;
+    }
+
+    public void SetLimit(int limit)
+    {
+        if (Busy || limit == QueueLimit) return;
+        settings.Limits[Factory.Id] = limit;
+        settings.Save(file);
+        ApplyLimit();
+        Changed?.Invoke();
+    }
+
+    public void Use(Factory next)
+    {
+        if (Busy || next == Factory) return;
+        parked[Factory] = (Amounts, sequence);
+        Factory = next;
+        (Amounts, sequence) = parked.TryGetValue(next, out var saved) ? saved : ([], new());
+        settings.Factory = next.Id;
+        settings.Save(file);
+        ApplyLimit();
+        (Status, Stopped) = ("", false);
+        Changed?.Invoke();
+    }
 
     private volatile bool stop;
     private static readonly Lazy<Reader> Reader = new(() => new Reader());
 
-    public IEnumerable<Ammo> Items => ExtraItem == null ? Catalog.Items : Catalog.Items.Prepend(ExtraItem);
+    public IEnumerable<Ammo> Items => Factory.Items.Select(i => prices.TryGetValue(i.Id, out var seen) ? i with { Price = seen } : i);
     public List<Request>? Order => Request.Plan(Amounts, sequence.Sorted(Items));
     /// <summary>Everything with a quantity, in the order it will be made.</summary>
     public List<Ammo> Selected => sequence.Sorted(Items).Where(i => Request.Parse(Amounts.GetValueOrDefault(i.Id)) != 0).ToList();
     public int Total => Order?.Sum(o => o.Count) ?? 0;
     public long Cost => Order?.Sum(o => (long)o.Count * o.Item.Price) ?? 0;
+    /// <summary>The most the order can cost, even if a sale ends on the way.</summary>
+    public long Limit => Order?.Sum(o => (long)o.Count * FactoryCatalog.Limit(o.Item)) ?? 0;
+    public double BuildSeconds => BuildTime.Estimate(Order ?? [], Factory);
     public bool Untimed => Order?.Any(o => o.Item.Seconds == 0) ?? false;
     public bool Valid => Order is { Count: > 0 } && ReviewItem == null;
 
@@ -64,7 +114,6 @@ public sealed class Planner
         if (Busy) return;
         Amounts.Clear();
         sequence.Clear();
-        ExtraItem = null;
         Status = "";
         Stopped = false;
         Changed?.Invoke();
@@ -85,9 +134,10 @@ public sealed class Planner
         var order = checkOnly ? [] : Order!;
         stop = false;
         (Busy, Checking, Confirmed, SecondsLeft, Stopped) = (true, checkOnly, 0, null, false);
-        Status = "Switch to Roblox with Assembly Control open.";
+        Status = $"Switch to Roblox with {Factory} open.";
         Changed?.Invoke();
-        new Thread(() => Work(order, checkOnly)) { IsBackground = true, Name = "Assembly" }.Start();
+        var factory = Factory;
+        new Thread(() => Work(order, checkOnly, factory)) { IsBackground = true, Name = "Assembly" }.Start();
     }
 
     private void Post(string message, int confirmed, double? left) => Dispatcher.UIThread.Post(() =>
@@ -97,7 +147,7 @@ public sealed class Planner
         Changed?.Invoke();
     });
 
-    private void Work(List<Request> order, bool checkOnly)
+    private void Work(List<Request> order, bool checkOnly, Factory factory)
     {
         Assembly? session = null;
         var began = false;
@@ -111,7 +161,7 @@ public sealed class Planner
         try
         {
             screen = new GameScreen(Reader.Value, () => stop);
-            session = new Assembly(screen) { Observer = recorder };
+            session = new Assembly(screen, factory) { Observer = recorder };
             session.Report = (message, count) => Post(message, count, session.SecondsLeft);
             for (var s = 6; s > 0; s--)
             {
@@ -125,7 +175,7 @@ public sealed class Planner
                 began = true;
                 session.Run(order);
                 result = $"Confirmed {session.Confirmed:N0} {(session.Confirmed == 1 ? "request" : "requests")}.";
-                // Items found on screen have no known build time.
+                // Some new types have no known build time.
                 if (order.All(o => o.Item.Seconds > 0)) result += $" The game finishes building in about {BuildTime.Text(session.SecondsLeft ?? 0)}.";
             }
         }
@@ -143,10 +193,10 @@ public sealed class Planner
         recorder.End(cause, session?.Stage ?? "Starting", result);
         screen?.Dispose();
         if (OperatingSystem.IsWindows()) Native.SetThreadExecutionState(0x80000000);
-        Dispatcher.UIThread.Post(() => Finish(result, began ? session : null, session?.ExtraItem, cause));
+        Dispatcher.UIThread.Post(() => Finish(result, began ? session : null, session?.Prices ?? [], cause));
     }
 
-    private void Finish(string result, Assembly? run, Ammo? found, Cause cause)
+    private void Finish(string result, Assembly? run, Dictionary<string, int> seen, Cause cause)
     {
         Stopped = cause is not (Cause.Finished or Cause.User);
         if (run != null)
@@ -156,16 +206,7 @@ public sealed class Planner
             if (run.Unverified != null) (ReviewItem, ReviewCount) = (run.Unverified, run.UnverifiedCount);
         }
         (Busy, Checking, Confirmed, SecondsLeft, Status) = (false, false, 0, null, result);
-        if (found != null && found != ExtraItem)
-        {
-            if (ExtraItem is { } old && Request.Parse(Amounts.GetValueOrDefault(old.Id)) != 0)
-                Status = $"Keep one extra type at a time. Remove {old.Name} from your order before scanning {found.Name}.";
-            else
-            {
-                if (ExtraItem != null) Amounts.Remove(ExtraItem.Id);
-                ExtraItem = found;
-            }
-        }
+        foreach (var (id, price) in seen) prices[id] = price;
         Changed?.Invoke();
         Finished?.Invoke();
     }

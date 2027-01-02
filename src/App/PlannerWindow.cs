@@ -12,7 +12,7 @@ public sealed class PlannerWindow : Window
         Field = Brush.Parse("#121519"), Muted = Brush.Parse("#9AA3AB"), Ink = Brush.Parse("#111417"), Red = Brush.Parse("#C93A3A"),
         Line = Brush.Parse("#2C3238");
 
-    private sealed record Row(Ammo Item, Border View, TextBox Quantity, Button Minus, Button Plus);
+    private sealed record Row(Ammo Item, Border View, TextBox Quantity, Button Minus, Button Plus, TextBlock Price);
 
     private readonly Planner model;
     private readonly List<Row> rows = [];
@@ -30,26 +30,41 @@ public sealed class PlannerWindow : Window
     private readonly Grid reviewBar = new() { ColumnDefinitions = new("*,Auto"), ColumnSpacing = 12 };
     private readonly Border dialog;
     private readonly ScrollViewer orderScroll;
-    private Ammo? shownExtra;
+    private Factory shownFactory;
+    private readonly List<(Factory Factory, Button Button)> buildings = [];
+    private readonly TextBox limit = new() { Background = Panel, Foreground = Amber, BorderBrush = Line, BorderThickness = new(1), Width = 48, MinWidth = 0, MinHeight = 28, Padding = new(4),
+        TextAlignment = TextAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center, MaxLength = 3 };
+    private readonly TextBlock plan = Text("", Muted, 12), alongside = Text("", Muted, 12);
 
     public PlannerWindow(Planner planner)
     {
         model = planner;
+        shownFactory = planner.Factory;
         Title = "Assembly Desk";
-        (Width, Height, MinWidth, MinHeight) = (960, 740, 800, 620);
+        (Width, Height, MinWidth, MinHeight) = (980, 780, 800, 640);
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = Back;
         var version = typeof(PlannerWindow).Assembly.GetName().Version!;
 
-        var title = new StackPanel { Children = { Text("Rocket Works", size: 21, weight: FontWeight.Bold), Text($"Assembly planner · Windows {version.Major}.{version.Minor}", Muted) } };
-        var limit = Text($"Queue limit {Assembly.Capacity}", Amber, weight: FontWeight.Medium);
-        limit.VerticalAlignment = VerticalAlignment.Center;
-        debug.VerticalAlignment = VerticalAlignment.Center;
-        var header = Columns("*,Auto,Auto", title, limit, debug);
+        var title = new StackPanel { Children = { Text("Assembly Desk", size: 21, weight: FontWeight.Bold), Text($"Assembly planner · Windows {version.ToString(3)}", Muted) } };
+        var limitName = Text("Queue limit", Amber, weight: FontWeight.Medium);
+        Avalonia.Automation.AutomationProperties.SetName(limit, "Queue limit");
+        ToolTip.SetTip(limit, "How many items can wait in this building’s queue. Change it here after an upgrade in the game.");
+        foreach (var c in new Control[] { limitName, limit, debug }) c.VerticalAlignment = VerticalAlignment.Center;
+        var header = Columns("*,Auto,Auto,Auto", title, limitName, limit, debug);
+
+        // The building that is open in the game. Each keeps its own order.
+        foreach (var factory in Factory.All)
+        {
+            var button = Action(factory.Title, Panel, Brushes.White);
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.Click += (_, _) => model.Use(factory);
+            buildings.Add((factory, button));
+        }
+        var chooser = Columns("*,*", buildings.Select(b => (Control)b.Button).ToArray());
+        chooser.Margin = new(0, 14, 0, 0);
 
         category.Items.Add("All types");
-        foreach (var g in Catalog.Items.Select(i => i.Group).Distinct()) category.Items.Add(g);
-        category.SelectedIndex = 0;
         var filters = Columns("*,Auto", search, category);
         filters.Margin = new(14, 14, 14, 10);
         var heads = Columns("*,Auto,120", Text("AMMO", Muted, 11), Text("UNIT COST", Muted, 11), Center(Text("QUANTITY", Muted, 11)));
@@ -63,12 +78,14 @@ public sealed class PlannerWindow : Window
         totals.Children.Add(Pair("Items", items));
         totals.Children.Add(Pair("Est. game cash", cost));
         totals.Children.Add(Pair("Est. build time", build));
-        ToolTip.SetTip(build, "Both assembly lines working, not counting items already in the queue");
+        ToolTip.SetTip(build, "All assembly lines working, not counting items already in the queue");
         running.Children.AddRange([progress, progressText, left, stop]);
-        idle.Children.Add(Text("Fills the queue to 63, then refills as both lines build. Check menu sends no clicks.", Muted, 12));
+        idle.Children.Add(plan);
         idle.Children.Add(Columns("Auto,*", check, start));
         foreach (var b in new[] { start, stop }) b.HorizontalAlignment = HorizontalAlignment.Stretch;
-        var middle = new Panel { Children = { orderScroll, empty }, Margin = new(0, 12) };
+        DockPanel.SetDock(alongside, Dock.Top);
+        alongside.Margin = new(0, 0, 0, 8);
+        var middle = new Panel { Children = { new DockPanel { Children = { alongside, orderScroll } }, empty }, Margin = new(0, 12) };
         var orderPanel = Card(Rows("Auto,*,Auto,Auto,Auto,Auto", orderHead, middle, invalid, totals, running, idle));
         orderPanel.Padding = new(16);
         foreach (var c in new Control[] { running, idle }) c.Margin = new(0, 12, 0, 0);
@@ -101,13 +118,17 @@ public sealed class PlannerWindow : Window
             },
         };
         dialog = new Border { Background = Brush.Parse("#B0000000"), Child = box, IsVisible = false };
-        var main = Rows("Auto,*,Auto", header, body, footer);
+        var main = Rows("Auto,Auto,*,Auto", header, chooser, body, footer);
         main.Margin = new(20);
         Content = new Panel { Children = { main, dialog } };
 
         foreach (var b in new[] { debug, why }) b.Click += (_, _) => new DebugWindow(model.Store, model.Busy).Show(this);
         search.TextChanged += (_, _) => Filter();
         category.SelectionChanged += (_, _) => Filter();
+        limit.TextChanged += (_, _) => { if (Places.Parse(limit.Text) is { } value) model.SetLimit(value); };
+        // Something that isn't a limit goes back to the last good one.
+        limit.LostFocus += (_, _) => limit.Text = model.QueueLimit.ToString();
+        limit.KeyDown += (_, e) => { if (e.Key == Avalonia.Input.Key.Enter) limit.Text = model.QueueLimit.ToString(); };
         reset.Click += (_, _) => model.Reset();
         check.Click += (_, _) => model.Start(true);
         stop.Click += (_, _) => model.Stop();
@@ -122,7 +143,7 @@ public sealed class PlannerWindow : Window
     public void AskToStart()
     {
         if (!model.Valid || model.Busy) return;
-        question.Text = $"Request {model.Total:N0} items for an estimated ${model.Cost:N0} of in-game cash. You have 6 seconds to switch to Roblox with Assembly Control open. Leave the mouse and keyboard alone while it scrolls and clicks. Press Esc to stop.";
+        question.Text = $"Request {model.Total:N0} items in {model.Factory} for about ${model.Cost:N0} of in-game cash, or up to ${model.Limit:N0} if a sale ends on the way. You have 6 seconds to switch to Roblox with {model.Factory} open. Leave the mouse and keyboard alone while it scrolls and clicks. Press Esc to stop.";
         dialog.IsVisible = true;
     }
 
@@ -134,8 +155,7 @@ public sealed class PlannerWindow : Window
         none.Margin = new(16);
         foreach (var item in model.Items)
         {
-            var meta = item.VisibleOnly ? "Keep this button in view at Start"
-                : $"{(item.Group == "Ballistic" ? "Ballistic · Standard" : item.Group)}  ·  {item.Seconds} s";
+            var meta = $"{item.Group}  ·  {(item.Seconds == 0 ? "time unknown" : $"{BuildTime.Shown(item, model.Factory):0.#} s")}";
             var name = new StackPanel { Spacing = 2, Children = { Text(item.Name, weight: FontWeight.Medium), Text(meta, Muted, 12) } };
             var price = Text($"${item.Price:N0}", Muted);
             price.VerticalAlignment = VerticalAlignment.Center;
@@ -157,10 +177,14 @@ public sealed class PlannerWindow : Window
             quantity.TextChanged += (_, _) => model.SetAmount(item, quantity.Text ?? "");
             var stepper = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Children = { minus, quantity, plus } };
             var view = new Border { Padding = new(16, 9, 14, 9), BorderBrush = Line, BorderThickness = new(0, 0, 0, 1), Child = Columns("*,Auto,120", name, price, stepper) };
-            rows.Add(new Row(item, view, quantity, minus, plus));
+            rows.Add(new Row(item, view, quantity, minus, plus, price));
             list.Children.Add(view);
         }
-        shownExtra = model.ExtraItem;
+        shownFactory = model.Factory;
+        category.Items.Clear();
+        category.Items.Add("All types");
+        foreach (var g in model.Factory.Items.Select(i => i.Group).Distinct()) category.Items.Add(g);
+        category.SelectedIndex = 0;
         Filter();
     }
 
@@ -177,14 +201,13 @@ public sealed class PlannerWindow : Window
             b.Click += (_, _) => act();
             return b;
         }
-        var first = chosen[0].VisibleOnly ? 1 : 0;
         var tools = new StackPanel
         {
             Orientation = Orientation.Horizontal,
             Children =
             {
-                Small("↑", $"Make {item.Name} earlier", index > first, () => model.Move(index, -1)),
-                Small("↓", $"Make {item.Name} later", index >= first && index + 1 < chosen.Count, () => model.Move(index, 1)),
+                Small("↑", $"Make {item.Name} earlier", index > 0, () => model.Move(index, -1)),
+                Small("↓", $"Make {item.Name} later", index + 1 < chosen.Count, () => model.Move(index, 1)),
                 Small("×", $"Remove {item.Name}", true, () => model.Remove(item)),
             },
         };
@@ -206,17 +229,27 @@ public sealed class PlannerWindow : Window
 
     private void Refresh()
     {
-        if (model.ExtraItem != shownExtra)
+        if (model.Factory != shownFactory)
         {
             search.Text = "";
-            category.SelectedIndex = 0;
             BuildRows();
         }
+        foreach (var (factory, button) in buildings)
+        {
+            var chosenOne = factory == model.Factory;
+            (button.Background, button.Foreground, button.IsEnabled) = (chosenOne ? Mint : Panel, chosenOne ? Ink : Brushes.White, !model.Busy);
+            Avalonia.Automation.AutomationProperties.SetName(button, factory.Title + (chosenOne ? ", chosen" : ""));
+        }
+        limit.IsEnabled = !model.Busy;
+        if (!limit.IsFocused) limit.Text = model.QueueLimit.ToString();
+        plan.Text = $"Fills the queue to {model.QueueLimit}{(model.ExtraPlaces > 0 ? $", plus {model.ExtraPlaces} for Munitions ammo" : "")}, then refills as items are built. Check menu tests that the app can read the game. It sends no clicks.";
+        var listed = model.Items.ToDictionary(i => i.Id);
         order.Children.Clear();
         foreach (var row in rows)
         {
             var text = model.Amounts.GetValueOrDefault(row.Item.Id, "");
             if ((row.Quantity.Text ?? "") != text) row.Quantity.Text = text;
+            row.Price.Text = $"${listed[row.Item.Id].Price:N0}";
             var count = Request.Parse(text);
             row.Quantity.Foreground = count == null ? Amber : Mint;
             row.View.Background = count == null ? Brush.Parse("#18FFC766") : count > 0 ? Brush.Parse("#0E6EE3BF") : null;
@@ -229,13 +262,15 @@ public sealed class PlannerWindow : Window
         var selected = order.Children.Count > 0;
         var valid = model.Order != null;
         var ordering = model.Busy && !model.Checking;
+        alongside.IsVisible = chosen.Count > 1;
+        alongside.Text = chosen.Any(model.Factory.Shares) && !chosen.All(model.Factory.Shares) ? "Made from top to bottom. Munitions ammo runs alongside." : "Made from top to bottom.";
         empty.IsVisible = !selected;
         orderScroll.IsVisible = selected;
         invalid.IsVisible = !valid;
         totals.IsVisible = valid && !ordering;
         items.Text = $"{model.Total:N0}";
         cost.Text = $"${model.Cost:N0}";
-        build.Text = !selected || !valid ? "–" : model.Untimed ? "Unknown" : BuildTime.Text(BuildTime.Estimate(model.Order!));
+        build.Text = !selected || !valid ? "–" : model.Untimed ? "Unknown" : BuildTime.Text(model.BuildSeconds);
         running.IsVisible = model.Busy;
         idle.IsVisible = !model.Busy;
         progress.IsVisible = progressText.IsVisible = ordering;
@@ -245,11 +280,11 @@ public sealed class PlannerWindow : Window
         left.IsVisible = ordering && model.SecondsLeft != null && !model.Untimed;
         left.Text = $"About {BuildTime.Text(model.SecondsLeft ?? 0)} until all are built";
         start.IsEnabled = model.Valid;
-        reset.IsEnabled = !model.Busy && (selected || model.ExtraItem != null);
+        reset.IsEnabled = !model.Busy && selected;
         reviewBar.IsVisible = model.ReviewItem != null;
         why.IsVisible = model.Stopped && !model.Busy;
         review.Text = $"{model.ReviewCount} × {model.ReviewItem?.Name} unverified and excluded from retries. Check your game queue before adding any again.";
-        status.Text = model.Status == "" ? "Open Rocket Works in a large or full-screen Roblox window." : model.Status;
+        status.Text = model.Status == "" ? $"Open {model.Factory} in a large or full-screen Roblox window." : model.Status;
     }
 
     internal static TextBlock Text(string text, IBrush? color = null, double size = 14, FontWeight weight = FontWeight.Normal) =>

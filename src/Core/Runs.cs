@@ -111,7 +111,7 @@ public sealed class Recorder : IRunObserver
         run = new RunRecord
         {
             Id = began.ToString("yyyy-MM-dd HH.mm.ss"), Began = began, CheckOnly = checkOnly, Order = order.Select(o => new RunLine(o.Item.Name, o.Count)).ToList(),
-            Version = typeof(Recorder).Assembly.GetName().Version is { } v ? $"{v.Major}.{v.Minor}" : "",
+            Version = typeof(Recorder).Assembly.GetName().Version is { } v ? v.Build > 0 ? v.ToString(3) : v.ToString(2) : "",
         };
         store.Save(run);
         store.Trim();
@@ -165,7 +165,7 @@ public sealed class Recorder : IRunObserver
             run.Unusable++;
             misses++;
             if (own != null) ownSince ??= clock();
-            var text = reading.Problem ?? (reading.Lost ? "Roblox said it was disconnected." : !reading.Menu ? "Couldn’t see the Rocket Works menu."
+            var text = reading.Problem ?? (reading.Lost ? "Roblox said it was disconnected." : !reading.Menu ? "Couldn’t see the factory menu."
                 : reading.Frozen ? $"The queue says IDLE with items still waiting: “{reading.Badge}” and “{reading.Queue}”."
                 : reading.Storage == null ? $"Couldn’t read the numbers. The app read “{reading.Badge}” and “{reading.Queue}”." : null);
             if (text != null && text != lastMiss) Add("trouble", text);
@@ -208,16 +208,16 @@ public static partial class Diagnosis
             Cause.Finished => run.CheckOnly ? ("The menu check worked.", "Nothing to do.") : ("The whole order was sent and confirmed.", "Nothing to do."),
             Cause.User => ("You stopped it.", "Esc, the Stop button, closing the window and the pointer in the top-left corner all do this."),
             Cause.Input => ("The mouse or keyboard was used.", $"The app stops at once so that no click lands in the wrong place. {Again} and leave both alone until it’s done."),
-            Cause.Focus => ("Roblox wasn’t in front.", $"Close whatever came up, open Assembly Control and {again}. Keep Roblox in front the whole time."),
+            Cause.Focus => ("Roblox wasn’t in front.", $"Close whatever came up, open the factory menu and {again}. Keep Roblox in front the whole time."),
             Cause.Window => ("The Roblox window moved, changed size or wasn’t fully visible.", $"Put the whole window on the screen, leave it there and {again}."),
             Cause.Covered => ("Another window was over the button.", $"Move or close that window, then {again}."),
             Cause.Connection => ("Roblox lost its connection.", $"Rejoin the game and open the menu again. Compare storage with the last count{(run.LastNumbers == null ? "" : $" ({run.LastNumbers})")} and add back what is missing. Items still in the queue may be lost."),
-            Cause.Menu => ("The Rocket Works menu wasn’t found on the screen.", $"Show the whole menu with its gold top border. Turn off HDR, Night light and screen color filters, then {again}."),
+            Cause.Menu => ("The factory menu wasn’t found on the screen.", $"Open the building that is chosen at the top of the app and show the whole menu. Turn off HDR, Night light and screen color filters, then {again}."),
             Cause.Counters => ("The storage number and the queue couldn’t be read.", $"Keep both in full view. If the queue is idle, build one item by hand so that the number changes, then {again}."),
             Cause.Storage => ("The storage number didn’t fit the clicks.", $"Something else may have changed storage, or a digit was read wrongly. Check the game, then {again}."),
             Cause.Receipt => ("The game didn’t take a click.", $"Check your game cash and that you can order this item by hand, then {again}."),
-            Cause.Stalled => ("The game stopped building.", $"The game is probably stuck. Rejoin it if both lines stand still, then {again}."),
-            Cause.Button => ("The Assemble button couldn’t be found or checked.", $"Bring the whole button and its price into view and {again}. Sale prices are fine if the button shows the discount."),
+            Cause.Stalled => ("The game stopped building.", $"The game is probably stuck. Rejoin it if nothing is being built, then {again}."),
+            Cause.Button => ("The Build button couldn’t be found or checked.", $"Keep the whole menu in view, select the item in the game yourself and {again}. Lower prices are fine. The app stops if an item costs more than its normal price."),
             Cause.Capture => ("Windows didn’t give the app a picture of the game.", $"Unlock the screen, make sure the game is visible and {again}."),
             _ => ("It stopped for a reason the app doesn’t know.", $"{Again}. If it happens again, copy the report and ask for help."),
         };
@@ -232,7 +232,7 @@ public static partial class Diagnosis
         return text;
     }
 
-    private static readonly HashSet<string> Known = ["STORAGE", "STORACE", "ASSEMBLY", "QUEUED", "QUEUE", "BUILDING", "MORE", "IDLE"];
+    private static readonly HashSet<string> Known = ["STORAGE", "STORACE", "ACTIVE", "WAITING", "UNREADABLE", "FOOTER", "IDLE", "ASSEMBLY", "QUEUED", "QUEUE", "BUILDING", "MORE"];
     [GeneratedRegex("“([^”]*)”")]
     private static partial Regex Quoted();
     [GeneratedRegex(@"\p{L}{2,}")]

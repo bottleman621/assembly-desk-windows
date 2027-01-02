@@ -11,7 +11,7 @@ public sealed class Reader : IDisposable
     {
         DoAngle = false, Padding = 0, ImgResize = Menu.Width, TextScore = 0.5f,
     };
-    private static readonly RapidOcrOptions Line = RapidOcrOptions.Default with { DoAngle = false, TextScore = 0.7f };
+    private static readonly RapidOcrOptions Single = RapidOcrOptions.Default with { DoAngle = false, TextScore = 0.7f };
 
     public Reader()
     {
@@ -24,6 +24,9 @@ public sealed class Reader : IDisposable
     }
 
     public List<LabelBox> Labels(SKBitmap panel) => Read(panel, Page);
+
+    /// <summary>Labels of a whole window, in its own pixels. Larger than a panel, because the menu may be a small part of it.</summary>
+    internal List<LabelBox> Screen(SKBitmap screen) => Read(screen, Page with { ImgResize = Math.Clamp(Math.Max(screen.Width, screen.Height), Menu.Width, 2600) });
 
     private List<LabelBox> Read(SKBitmap image, RapidOcrOptions options) =>
         ocr.Detect(image, options).TextBlocks.Select(b =>
@@ -44,6 +47,14 @@ public sealed class Reader : IDisposable
         s => Draw(s, s.Width * 2, s.Height * 2, 0, true),
     ];
 
+    /// <summary>The same for one line of the factory menu. At its own size the reader loses digits, so it is always made larger.</summary>
+    private static readonly Func<SKBitmap, SKBitmap>[] LinePasses =
+    [
+        s => Draw(s, s.Width * 2, s.Height * 2, 0, false), s => Draw(s, s.Width * 2, s.Height * 2, 0, true),
+        s => Draw(s, s.Width * 3, s.Height * 3, 0, false), s => Draw(s, s.Width * 3, s.Height * 3, 0, true),
+    ];
+    internal const int FactoryPasses = 4;
+
     private static SKBitmap Draw(SKBitmap strip, int width, int height, float top, bool negative)
     {
         var result = new SKBitmap(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
@@ -51,7 +62,7 @@ public sealed class Reader : IDisposable
         using var image = SKImage.FromBitmap(strip);
         // Dark letters on white, in grey.
         using var paint = new SKPaint { ColorFilter = negative ? SKColorFilter.CreateHighContrast(true, SKHighContrastConfigInvertStyle.InvertBrightness, 0.3f) : null };
-        canvas.DrawImage(image, SKRect.Create(0, top, width, negative ? height : strip.Height), new SKSamplingOptions(SKCubicResampler.Mitchell), paint);
+        canvas.DrawImage(image, SKRect.Create(0, top, width, top < 0 ? strip.Height : height), new SKSamplingOptions(SKCubicResampler.Mitchell), paint);
         return result;
     }
 
@@ -112,8 +123,18 @@ public sealed class Reader : IDisposable
         if (!panel.ExtractSubset(crop, rect)) return null;
         using var copy = Passes[pass](crop);
         // The detector can split one line at a gap. Rejoin in reading order.
-        var parts = Read(copy, Line).OrderBy(l => l.Box.X).Select(l => l.Text).ToList();
+        var parts = Read(copy, Single).OrderBy(l => l.Box.X).Select(l => l.Text).ToList();
         return parts.Count == 0 ? null : string.Join(" ", parts);
+    }
+
+    /// <summary>One line of text from a part of the factory menu, or nothing if the part holds several lines.</summary>
+    internal string Line(SKBitmap panel, SKRectI rect, int pass)
+    {
+        using var crop = new SKBitmap();
+        if (!panel.ExtractSubset(crop, rect)) return "";
+        using var copy = LinePasses[pass](crop);
+        var parts = Read(copy, Single).OrderBy(l => l.Box.X).ToList();
+        return parts.Count == 0 || parts.Any(p => Math.Abs(p.Box.MidY - parts[0].Box.MidY) >= copy.Height * 0.25) ? "" : string.Join(" ", parts.Select(l => l.Text));
     }
 
     public void Dispose() => ocr.Dispose();

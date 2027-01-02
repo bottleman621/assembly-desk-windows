@@ -7,7 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RootNamespace>AssemblyDesk</RootNamespace>
     <AssemblyName>AssemblyDesk</AssemblyName>
-    <Version>1.8.0</Version>
+    <Version>1.9.8</Version>
     <Product>Assembly Desk</Product>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>icon.ico</ApplicationIcon>

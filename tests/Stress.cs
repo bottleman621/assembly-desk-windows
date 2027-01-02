@@ -25,10 +25,10 @@ sealed class Dice(long seed)
     public double Pick(double low, double high) => low + (high - low) * Unit();
     public int Pick(int low, int high) => low + (int)(Next() % (ulong)(high - low + 1));
     public T Of<T>(params T[] list) => list[Pick(0, list.Length - 1)];
-    public Ammo Item() => Catalog.Items[Pick(0, Catalog.Items.Count - 1)];
+    public Ammo Item() => Stress.Goods[Pick(0, Stress.Goods.Count - 1)];
     public List<Ammo> Shuffled()
     {
-        var list = Catalog.Items.ToList();
+        var list = Stress.Goods.ToList();
         for (var n = list.Count - 1; n > 0; n--) { var k = Pick(0, n); (list[n], list[k]) = (list[k], list[n]); }
         return list;
     }
@@ -66,6 +66,8 @@ sealed class Trouble
     public Func<int, bool> Skips = _ => false;
     /// <summary>Seconds until a click counts, by the time it was sent.</summary>
     public Func<double, double> Lag = _ => 0;
+    /// <summary>What the factory menu shows for an item at a time, instead of the price by the spans above.</summary>
+    public Func<Ammo, double, int?>? Price;
     /// <summary>The driver call that ends the run.</summary>
     public int StopAt = int.MaxValue;
 }
@@ -94,13 +96,23 @@ sealed class Game : IMenuDriver, IRunObserver
     private readonly double limit;
     private readonly Dice dice;
     public double Now { get; private set; }
-    public int Calls, Stored, Clicks, ClicksWhenFull, ClicksInDoubt, ClicksWhenHidden, ClicksLost, MostOpen;
+    public int Calls, Stored, Clicks, ClicksWhenFull, ClicksInDoubt, ClicksWhenHidden, ClicksLost, ClicksAstray, ClicksTooDear, ClicksKeep, MostOpen;
+    /// <summary>Items the game had no room for, and the longest queue.</summary>
+    public int Refused, Most;
+    /// <summary>Seconds since the first order with nothing left to build.</summary>
+    public double Idle;
+    private readonly FactoryScene? scene;
+    private readonly FactoryFloor floor;
+    private Ammo? Chosen => scene?.Factory.Find(scene.Selected);
+    /// <summary>Only an order with one kind of ammo knows how many places are free.</summary>
+    public bool Mixed;
+    /// <summary>The menu flipped after the last picture of it, so nobody can know. Clicks that bought something then.</summary>
+    private bool unseen;
+    public int BoughtUnseen;
     /// <summary>Waiting items when the server went away.</summary>
     public int? LostQueue;
     public readonly List<Ammo> Accepted = [];
     private int looks;
-    private readonly Queue<Ammo> waiting = [];
-    private readonly List<double> ends = [];
     private readonly Queue<(double At, Ammo Item)> arriving = [];
     private double lastArrival;
     private string group;
@@ -112,22 +124,30 @@ sealed class Game : IMenuDriver, IRunObserver
     private bool doubted, visible;
     /// <summary>The engine's own books, as confirmed and unverified clicks.</summary>
     public Func<(int Confirmed, int Unverified)> Books = () => (0, 0);
-    public int Pending => ends.Count + waiting.Count;
+    public int Pending => floor.Pending;
 
-    public Game(Trouble trouble, int stored, IEnumerable<Ammo> queue, long seed, string group, double limit)
+    public Game(Trouble trouble, int stored, IEnumerable<Ammo> queue, long seed, string group, double limit, Factory? factory = null, Ammo? chosen = null, bool strict = false)
     {
         (this.trouble, Stored, this.group, this.limit) = (trouble, stored, group, limit);
         flips = new(trouble.Flips.Order());
         dice = new Dice(seed + 77);
+        floor = new FactoryFloor(factory) { Strict = strict };
+        if (factory != null)
+            scene = new FactoryScene(factory, chosen is { VisibleOnly: false } ? chosen.Name : factory.Items[chosen == null ? (int)(seed % factory.Items.Count) : 0].Name, new[] { 25, 60, 110, 200 }[seed % 4]);
         foreach (var item in queue) Enqueue(item);
     }
 
     private void Enqueue(Ammo item)
     {
-        if (ends.Count >= 2) { waiting.Enqueue(item); return; }
+        floor.Add(item);
+        floor.Start(Now, Time);
+    }
+
+    private double Time(Ammo item)
+    {
         // The extra item has no recorded time. Here it takes 40 s.
         var seconds = (item.Seconds > 0 ? item.Seconds : 40) * dice.Pick(trouble.Pace.Low, trouble.Pace.High);
-        ends.Add(Now + (trouble.Rushes.Cover(Now) ? Math.Max(Math.Min(seconds, 1), seconds / 3) : seconds));
+        return trouble.Rushes.Cover(Now) ? Math.Max(Math.Min(seconds, 1), seconds / 3) : seconds;
     }
 
     private void Advance(double seconds)
@@ -148,22 +168,26 @@ sealed class Game : IMenuDriver, IRunObserver
         var target = Now + seconds;
         while (true)
         {
-            var build = ends.Count == 0 ? double.PositiveInfinity : ends.Min();
+            var build = floor.NextEnd;
             var arrival = arriving.TryPeek(out var next) ? next.At : double.PositiveInfinity;
             if (Math.Min(build, arrival) > target) break;
-            Now = Math.Max(Now, Math.Min(build, arrival));
+            var moment = Math.Max(Now, Math.Min(build, arrival));
+            if (Pending == 0 && Accepted.Count > 0) Idle += moment - Now;
+            Now = moment;
             if (build <= arrival)
             {
-                ends.Remove(build);
+                floor.FinishNext();
                 Stored++;
-                if (waiting.Count > 0) Enqueue(waiting.Dequeue());
+                floor.Start(Now, Time);
             }
             else
             {
                 var item = arriving.Dequeue().Item;
-                if (Pending < Assembly.Capacity) { Accepted.Add(item); Enqueue(item); }
+                if (floor.Room(item) == 0) Refused++; else { Accepted.Add(item); Enqueue(item); }
+                Most = Math.Max(Most, Pending);
             }
         }
+        if (Pending == 0 && Accepted.Count > 0) Idle += target - Now;
         Now = target;
     }
 
@@ -181,7 +205,9 @@ sealed class Game : IMenuDriver, IRunObserver
         while (flips.TryPeek(out var next) && next <= Now)
         {
             flips.Dequeue();
+            unseen = true;
             group = dice.Of("Rockets", "Ballistic", "Cruise", "Drones", "Defense");
+            if (scene != null) { scene.Selected = dice.Of(scene.Factory.Items.ToArray()).Name; scene.Scroll(dice.Pick(-20, 20)); }
             position = 0;
         }
     }
@@ -202,12 +228,26 @@ sealed class Game : IMenuDriver, IRunObserver
     private Menu See()
     {
         Flip();
+        unseen = false;
         if (Now >= trouble.Drop + trouble.MessageAfter) { visible = false; return Menu.Missing(lost: true); }
         visible = !trouble.Hidden.Cover(Now);
         var real = new Storage(Stored, Pending);
         stuck = trouble.Frozen.Cover(Now) ? stuck ?? real : null;
         displayed = stuck ?? real;
         if (!visible) return Menu.Missing();
+        if (scene != null)
+        {
+            var counters = trouble.Dark.Cover(Now) ? null : trouble.Misread(displayed.Value, Now);
+            if (counters != null) shown = counters;
+            var pending = displayed.Value.Pending;
+            if (trouble.Jumpy.Cover(Now) && looks % 2 == 0) pending = pending == 0 ? 1 : 0;
+            bool sale = trouble.Sales.Cover(Now), high = trouble.Priced.Cover(Now);
+            var time = Now;
+            // The listed prices are sale prices. Without the sale they are doubled, which is still fine.
+            // The pointer covers x5 now and then.
+            return scene.Menu(counters, pending, trouble.Bare.Cover(Now), stuck == null && Chosen is { } c && floor.Full(c), !dice.Chance(0.2),
+                item => trouble.Price is { } price ? price(item, time) : item.Price * (high ? 3 : sale ? 1 : 2));
+        }
         static LabelBox L(string text, double x, double y) => new(text, new Box(x - 50, y - 10, 100, 20));
         var labels = new List<LabelBox> { L("Rocket Works / Assembly Control", 397, 76) };
         foreach (var (name, x, y) in Tabs)
@@ -236,8 +276,12 @@ sealed class Game : IMenuDriver, IRunObserver
     }
 
     public bool Agree(Menu menu, Storage storage) => displayed is { } real && trouble.Agree(storage, real);
-    void IRunObserver.Look(Menu? menu, Reading reading, int? own, bool trusted) { if (reading.Storage != null) doubted = !trusted; }
-    void IRunObserver.Note(NoteKind kind, string text, int count) { }
+    void IRunObserver.Look(Menu? menu, Reading reading, int? own, bool trusted) 
+    {
+        if (reading.Storage != null) doubted = !trusted;
+        Stress.Diary?.Invoke($"{Now:0.0} real {Stored}+{Pending} shown {reading.Storage} own {own} {(trusted ? "" : "not trusted")}{(menu is { Factory.Full: true } ? " FULL" : "")}");
+    }
+    void IRunObserver.Note(NoteKind kind, string text, int count) => Stress.Diary?.Invoke($"      {text}");
     public void VerifyRecipient(Pt point) => Step();
 
     public void Click(Pt point)
@@ -247,8 +291,47 @@ sealed class Game : IMenuDriver, IRunObserver
         Press(point, false);
     }
 
-    private void Press(Pt point, bool rapid)
+    public BuildPlace? Place(Menu menu)
     {
+        Step();
+        if (scene == null || !visible || trouble.Bare.Cover(Now) || Chosen is { } c && floor.Full(c)) return null;
+        // The button may be halfway, which reads as nothing.
+        BuildPlace? place = dice.Chance(0.1) ? null : scene.Place((stuck ?? new Storage(Stored, Pending)).Pending);
+        Advance(0.08);
+        return place;
+    }
+
+    private void PressFactory(FactoryScene scene, Pt point, bool rapid, bool buying)
+    {
+        var (hit, card) = scene.Hit(point, Pending);
+        // While it jumps, the button is where the last picture showed it.
+        if (hit == FactoryScene.Spot.Nothing && trouble.Jumpy.Cover(Now)) (hit, card) = scene.Hit(point, Pending == 0 ? 1 : 0);
+        var units = hit switch { FactoryScene.Spot.Build => 1, FactoryScene.Spot.Five => 5, _ => 0 };
+        if (hit == FactoryScene.Spot.Keep) ClicksKeep++;
+        if (hit == FactoryScene.Spot.Card) scene.Selected = card!;
+        // A click that was meant to order has to hit one of the two buttons.
+        if (buying && units == 0) ClicksAstray++;
+        if (units == 0) return;
+        Clicks += units;
+        if (Now >= trouble.Drop) ClicksLost += units;
+        if (!visible) ClicksWhenHidden++;
+        var item = Chosen!;
+        if (floor.Room(item) < units + arriving.Count && Now < trouble.Drop && !Mixed && !(floor.Strict && scene.Factory.Shares(item))) ClicksWhenFull++;
+        if (trouble.Priced.Cover(Now) && trouble.Priced.Cover(Now - 2)) ClicksTooDear++;
+        if (rapid && trouble.Skips(Clicks)) return;
+        if (unseen) BoughtUnseen += units;
+        if (floor.Takes(item, units) == 0) { Refused += units; return; }
+        for (var n = 0; n < units; n++)
+        {
+            lastArrival = Math.Max(Now + trouble.Lag(Now), arriving.Count > 0 ? lastArrival : 0);
+            arriving.Enqueue((lastArrival, item));
+        }
+        Advance(0);
+    }
+
+    private void Press(Pt point, bool rapid, bool buying = false)
+    {
+        if (scene != null) { PressFactory(scene, point, rapid, buying); return; }
         foreach (var (name, x, y) in Tabs)
         {
             if (At(x, y) != point) continue;
@@ -279,14 +362,15 @@ sealed class Game : IMenuDriver, IRunObserver
         if (count == 1 && anchor == null) { if (doubted) ClicksInDoubt++; }
         else
         {
-            var from = anchor ??= origin;
+            var from = anchor ?? origin;
+            if (scene == null || unverified == 0) anchor = from;
             if (doubted || origin < from || origin > from + unverified) ClicksInDoubt += count;
         }
         Advance(0.08);
         for (var n = 0; n < count; n++)
         {
             Step();
-            Press(point, n > 0);
+            Press(point, n > 0, true);
             Advance(Math.Max(0.018, Math.Min(gap, 0.045)));
             sent();
             MostOpen = Math.Max(MostOpen, Books().Unverified);
@@ -298,6 +382,7 @@ sealed class Game : IMenuDriver, IRunObserver
     {
         Step();
         Advance(0.1);
+        scene?.Scroll(lines);
         position = lines > 0 ? 0 : Math.Min(position + 1, Shelf.Count - 1);
     }
 
@@ -319,12 +404,22 @@ sealed class Plan
     public bool Slow;
     /// <summary>A wrong number can hide a skipped click, which leaves the order a little short. That costs nothing.</summary>
     public bool MayFallShort;
+    /// <summary>The same, but only by as many as the game had no room for.</summary>
+    public bool MayHideRefusals;
+    /// <summary>Items taken out of storage for real. If that happens during a click, it looks just like a skipped click, and as many are ordered again.</summary>
+    public int Taken;
     /// <summary>Nothing here should stop the run.</summary>
     public bool MustFinish;
 }
 
 static class Stress
 {
+    /// <summary>The menu that is played. Null for the old Rocket Works.</summary>
+    private static Factory? factory;
+    public static Action<string>? Diary;
+    public static IReadOnlyList<Ammo> Goods => factory?.Items ?? Catalog.Items;
+    private static bool Shared(Ammo item) => factory?.Shares(item) == true;
+
     sealed record Outcome(Game Game, Exception? Ended, List<string> Faults);
 
     /// <summary>One order from start to stop, checked against the game's own books.</summary>
@@ -338,8 +433,10 @@ static class Stress
             .SelectMany(s => s).Select(s => s.To).Where(t => t < 1e6).DefaultIfEmpty(0).Max();
         // Generous. A run still going after this will never end.
         var limit = work * Math.Max(2, trouble.Pace.High * 2) + clear + 6 * 3600;
-        var game = new Game(trouble, plan.Stored, plan.Queue, seed, orders[0].Item.VisibleOnly ? orders[0].Item.Group : "Rockets", limit);
-        var engine = new Assembly(game) { Observer = game };
+        var game = new Game(trouble, plan.Stored, plan.Queue, seed, orders[0].Item.VisibleOnly ? orders[0].Item.Group : "Rockets", limit,
+            factory, seed % 3 == 0 ? orders[0].Item : null, seed % 5 == 0);
+        game.Mixed = orders.Select(o => Shared(o.Item)).Distinct().Count() > 1 || factory == Factory.Rocket && plan.Queue.Count >= 10;
+        var engine = new Assembly(game, factory) { Observer = game };
         game.Books = () => (engine.Confirmed, engine.UnverifiedCount);
         Exception? ended = null;
         try { engine.Run(orders); } catch (Exception e) when (e is Halt or Endless or Interrupted) { ended = e; }
@@ -351,10 +448,15 @@ static class Stress
         if (ended is Endless) faults.Add("never ended");
         if (plan.MustFinish && ended != null) faults.Add($"stopped at {over:0} s: {ended.Message}");
         foreach (var (item, count) in orders)
-            if (game.Accepted.Count(a => a == item) is var made && made > count) faults.Add($"ordered {made - count} too many of {count} x {item.Name}");
+            if (game.Accepted.Count(a => a == item) is var made && made > count + plan.Taken) faults.Add($"ordered {made - count} too many of {count} x {item.Name}");
         var places = game.Accepted.Select(made => orders.FindIndex(o => o.Item == made)).ToList();
-        if (places.Contains(-1)) faults.Add("ordered an item that wasn't asked for");
-        if (places.Zip(places.Skip(1)).Any(p => p.First > p.Second)) faults.Add("ordered items in the wrong order");
+        if (places.Count(p => p == -1) > game.BoughtUnseen) faults.Add("ordered an item that wasn't asked for");
+        // The two kinds of ammo run alongside each other, each in its own order.
+        foreach (var kind in new[] { true, false })
+        {
+            var own = places.Where(p => p >= 0 && Shared(orders[p].Item) == kind).ToList();
+            if (game.BoughtUnseen == 0 && own.Zip(own.Skip(1)).Any(p => p.First > p.Second)) faults.Add("ordered items in the wrong order");
+        }
         if (game.ClicksWhenFull > 0 && !plan.Slow) faults.Add($"{game.ClicksWhenFull} clicks at a full queue");
         if (game.ClicksInDoubt > 0) faults.Add($"{game.ClicksInDoubt} clicks while the counters contradicted the count");
         if (game.ClicksWhenHidden > 0) faults.Add($"{game.ClicksWhenHidden} clicks on a hidden menu");
@@ -363,14 +465,24 @@ static class Stress
         {
             // With an empty queue there is nothing to contradict, so only the missing receipt shows it.
             var cause = (ended as Halt)?.Cause;
-            if (cause != Cause.Connection && !(cause == Cause.Receipt && lost == 0 && trouble.MessageAfter >= 50)) faults.Add($"lost the server with {lost} queued, but said {cause}");
+            // The factory's own sign of a lost server isn't known, so there only Roblox's message is certain.
+            var unclear = factory != null && trouble.MessageAfter > 50;
+            if (cause != Cause.Connection && !(cause == Cause.Receipt && lost == 0 && trouble.MessageAfter >= 50)
+                && !(unclear && cause is Cause.Receipt or Cause.Stalled or Cause.Storage or Cause.Counters)) faults.Add($"lost the server with {lost} queued, but said {cause}");
             var late = over - trouble.Drop;
-            if (lost > 0 && late > Math.Min(trouble.IdleAfter + Assembly.FrozenTime, trouble.MessageAfter) + 30) faults.Add($"took {late:0} s to notice the lost server");
+            if (lost > 0 && !(factory != null && trouble.MessageAfter >= 50) && late > Math.Min(trouble.IdleAfter + Assembly.FrozenTime, trouble.MessageAfter) + 30) faults.Add($"took {late:0} s to notice the lost server");
         }
+        // The button drops when the queue runs dry. While the numbers are unreadable, a whole refill can miss,
+        // and when an event builds items faster than they are clicked, more than one. That costs nothing.
+        if (game.ClicksAstray > 2 * (Assembly.Capacity + Places.Extra) && trouble.Flips.Count == 0) faults.Add($"{game.ClicksAstray} ordering clicks missed the buttons");
+        if (game.ClicksKeep > 0) faults.Add($"{game.ClicksKeep} clicks on AUTO KEEP");
+        if (game.ClicksTooDear > 0) faults.Add($"{game.ClicksTooDear} clicks above the limit");
         var left = engine.Remaining.Values.Sum(int.Parse);
         if (left + engine.Confirmed + engine.UnverifiedCount != asked) faults.Add($"{left} left + {engine.Confirmed} confirmed + {engine.UnverifiedCount} unverified isn't {asked}");
-        if (game.Clicks < engine.Confirmed + engine.UnverifiedCount) faults.Add("counted clicks that were never sent");
-        if (ended == null && game.Accepted.Count != asked && !(plan.MayFallShort && game.Accepted.Count < asked)) faults.Add($"said it finished with {game.Accepted.Count} of {asked}");
+        if (game.ClicksAstray == 0 && game.Clicks < engine.Confirmed + engine.UnverifiedCount) faults.Add("counted clicks that were never sent");
+        if (ended == null && game.Accepted.Count != asked && !(plan.MayFallShort && game.Accepted.Count < asked)
+            && !(plan.MayHideRefusals && asked > game.Accepted.Count && asked - game.Accepted.Count <= game.Refused)
+            && !(plan.Taken > 0 && game.Accepted.Count > asked && game.Accepted.Count <= asked + plan.Taken)) faults.Add($"said it finished with {game.Accepted.Count} of {asked}");
         return new Outcome(game, ended, faults);
     }
 
@@ -378,11 +490,11 @@ static class Stress
 
     // MARK: Ingredients
 
-    static Ammo Item(string name) => Catalog.Items.First(i => i.Name == name);
+    static Ammo Item(string name) => Goods.FirstOrDefault(i => i.Name == name) ?? Goods.First(i => i.Seconds > 0);
     static List<Request> Order(Dice dice, int least = 1, int types = 4, int most = 70) =>
         dice.Shuffled().Take(dice.Pick(least, types)).Select(i => new Request(i, dice.Pick(1, most))).ToList();
     static List<Ammo> Backlog(Dice dice) => !dice.Chance(0.6) ? [] :
-        Enumerable.Range(0, dice.Of(1, 2, 5, 40, 62, 63)).Select(_ => dice.Chance(0.2) ? Game.Extra : dice.Item()).ToList();
+        Enumerable.Range(0, dice.Of(1, 2, 5, 40, Assembly.Capacity - 1, Assembly.Capacity)).Select(_ => dice.Chance(0.2) ? Game.Extra : dice.Item()).ToList();
     static List<Span> Spells(Dice dice, int low, int high, double longest, double from = 5, double within = 900, double shortest = 1) =>
         Enumerable.Range(0, dice.Pick(low, high)).Select(_ => { var start = dice.Pick(from, within); return new Span(start, start + dice.Pick(shortest, longest)); }).ToList();
 
@@ -418,13 +530,13 @@ static class Stress
     static readonly (double, double) Honest = (0.6, 1.1);
     static readonly List<Span> Forever = [new Span(0, double.MaxValue)];
 
-    // MARK: Scenarios
+    // MARK: Scenarios. A negative number of runs is for the factory menu only.
 
     static readonly (string Name, int Runs, Func<int, Dice, Plan> Make)[] Scenarios =
     [
         ("clean screen, skipped clicks", 60, (seed, dice) => new Plan { Orders = Order(dice), Queue = Backlog(dice), MustFinish = true,
             Trouble = new() { Pace = Honest, Skips = Skipping(seed, dice.Pick(0.0, 0.5)) } }),
-        ("one to 5,000 items", 7, (seed, dice) => new Plan { Orders = [new(dice.Item(), new[] { 1, 2, 62, 63, 64, 1000, 5000 }[seed % 7])], MustFinish = true,
+        ("one to 5,000 items", 7, (seed, dice) => new Plan { Orders = [new(dice.Item(), new[] { 1, 2, Assembly.Capacity - 1, Assembly.Capacity, Assembly.Capacity + 1, 1000, 5000 }[seed % 7])], MustFinish = true,
             Trouble = new() { Dark = Spells(dice, 0, 20, 60, within: 10_000) } }),
         ("counters unreadable for seconds to hours", 80, (seed, dice) => new Plan { Orders = Order(dice), Queue = Backlog(dice),
             Trouble = new() { Pace = Honest, Dark = Spells(dice, 1, 6, dice.Of(5.0, 60, 600, 7200)), Skips = Skipping(seed, dice.Of(0, 0.1, 0.4)) } }),
@@ -436,7 +548,7 @@ static class Stress
             Trouble = new() { Pace = Honest, Skips = Skipping(seed, dice.Of(0, 0.2)), Misread = Sticky(seed, dice.Pick(0.02, 0.3)) } }),
         ("wrong number that fits, slow items", 150, (seed, dice) => new Plan
         {
-            Orders = [new(dice.Of(Catalog.Items.Where(i => i.Seconds > 10).ToArray()), dice.Pick(20, 60))], Stored = dice.Pick(50_000, 59_999),
+            Orders = [new(dice.Of(Goods.Where(i => i.Seconds > 10).ToArray()), dice.Pick(20, 60))], Stored = dice.Pick(50_000, 59_999),
             Trouble = new() { Misread = Sticky(seed, 0.25, 0), Dark = Spells(dice, 2, 8, 400, shortest: 20) },
         }),
         ("first number misread", 150, (_, dice) =>
@@ -455,12 +567,13 @@ static class Stress
         }),
         ("total jumps up or down", 60, (seed, dice) =>
         {
-            var plan = new Plan { Orders = Order(dice), Queue = Backlog(dice) };
+            // A total that goes up by one for good, just as the game takes three of five, looks like four of five.
+            var plan = new Plan { Orders = Order(dice), Queue = Backlog(dice), MayHideRefusals = true };
             var jumps = Spells(dice, 1, 4, dice.Of(5.0, 100, 100_000));
             var by = dice.Of(-1000, -40, -3, -1, 1, 3, 40, 1000);
             plan.Trouble.Misread = (real, time) => jumps.Cover(time) ? real with { Stored = real.Stored + by } : real;
             // A real change looks the same whichever way it's read.
-            if (seed % 4 == 1) plan.Trouble.Agree = (_, _) => true;
+            if (seed % 4 == 1) (plan.Trouble.Agree, plan.Taken) = ((_, _) => true, by is -1 or -3 ? -by : 0);
             return plan;
         }),
         ("queue count misread in both lines", 60, (seed, dice) => new Plan { Orders = Order(dice), Queue = Backlog(dice), Trouble = new()
@@ -509,7 +622,8 @@ static class Stress
             // Nothing is being built any more, so only a second way of reading can prove it.
             var plan = new Plan { Orders = [new(Item("IRIS-T SLM Missile"), all ? 20 : 300)], MustFinish = seed % 2 == 0 };
             plan.Trouble.Skips = click => click == 10;
-            List<Span> gone = [new Span(dice.Pick(11.0, 14), dice.Pick(45.0, all ? 95 : 300))];
+            // Once everything is sent, the app waits a minute for the numbers. The factories build 20 of these sooner.
+            List<Span> gone = [new Span(dice.Pick(11.0, 14), dice.Pick(45.0, !all ? 300 : factory == null ? 95 : 70))];
             if (dice.Chance(0.5)) plan.Trouble.Dark = gone; else plan.Trouble.Hidden = gone;
             return plan;
         }),
@@ -517,15 +631,15 @@ static class Stress
         {
             var plan = new Plan { Orders = [new(Item("IRIS-T SLM Missile"), dice.Of(35, 40, 500))], MustFinish = true };
             var back = false;
-            plan.Trouble.Skips = click => { back = back || click > 33; return click == 10; };
-            plan.Trouble.Misread = (real, time) => time > 20 && !back ? null : real;
+            plan.Trouble.Skips = click => { back = back || click >= (factory == null ? 34 : 30); return click == 10; };
+            plan.Trouble.Misread = (real, time) => time > (factory == null ? 20 : 60) && !back ? null : real;
             var late = dice.Pick(0.2, 4);
-            plan.Trouble.Lag = time => time > 25 ? late : 0;
+            plan.Trouble.Lag = time => time > (factory == null ? 25 : 65) ? late : 0;
             return plan;
         }),
         ("button jumps about at a refill", 20, (_, dice) =>
         {
-            var item = dice.Item();
+            var item = dice.Of(Goods.Where(i => i.Seconds > 0).ToArray());
             var refill = item.Seconds * 21;
             return new Plan { Orders = [new(item, 150)], MustFinish = true, Trouble = new() { Jumpy = [new Span(refill, refill + dice.Pick(60.0, 200))] } };
         }),
@@ -548,7 +662,8 @@ static class Stress
             return new Plan { Orders = Order(dice), MayFallShort = true, Trouble = new()
                 { Skips = Skipping(seed, 0.4), Misread = (real, time) => { looks++; return time > from ? real with { Stored = real.Stored + looks % 2 } : real; } } };
         }),
-        ("item without a known build time", 40, (seed, dice) => new Plan { Orders = [new(Game.Extra, dice.Pick(1, 150)), .. Order(dice, 1, 2)], Queue = Backlog(dice),
+        ("item without a known build time", 40, (seed, dice) => new Plan { Orders = [new(factory == null ? Game.Extra : dice.Of(Goods.Where(i => i.Seconds == 0).ToArray()), dice.Pick(1, 150)),
+                .. Order(dice, 1, 2).Where(o => factory == null || o.Item.Seconds > 0)], Queue = Backlog(dice),
             Trouble = new() { Dark = Spells(dice, 0, 4, 600), Skips = Skipping(seed, 0.1) } }),
         ("screen never comes back", 60, (seed, dice) =>
         {
@@ -563,6 +678,19 @@ static class Stress
             Pace = Honest, Drop = dice.Pick(2.0, 900), IdleAfter = dice.Pick(0.0, 30), MessageAfter = dice.Chance(0.6) ? dice.Pick(0.0, 600) : double.PositiveInfinity,
             Dark = Spells(dice, 0, 2, 20), Skips = Skipping(seed, dice.Of(0, 0.1)),
         } }),
+        ("the event builds everything in a moment", -150, (seed, dice) => new Plan { Orders = Order(dice, most: 200), Queue = Backlog(dice), MustFinish = true,
+            Trouble = new() { Pace = (0.05, 0.25), Skips = Skipping(seed, dice.Of(0, 0.1)), Lag = _ => 0.2, Look = 0.9 } }),
+        ("the two numbers are a moment apart", -150, (seed, dice) =>
+        {
+            Storage? before = null;
+            return new Plan { Orders = Order(dice), Queue = Backlog(dice), MustFinish = true, Trouble = new() { Skips = Skipping(seed, dice.Of(0, 0.1)), Misread = (real, _) =>
+            {
+                var old = before;
+                before = real;
+                // Storage counts the finished item while the queue still shows it.
+                return old is { } o && real.Stored > o.Stored && real.Pending < o.Pending && real.Stored % 3 == 0 ? real with { Pending = Math.Min(Assembly.Capacity, real.Pending + 1) } : real;
+            } } };
+        }),
         ("everything at once", 300, (seed, dice) =>
         {
             var plan = new Plan { Orders = Order(dice), Queue = Backlog(dice), Stored = dice.Pick(100, 99_999), MayFallShort = true };
@@ -580,7 +708,16 @@ static class Stress
         }),
     ];
 
-    public static void Run(Action<bool, string> check, int first = 1)
+    /// <summary>Plays the old Rocket Works, or a factory with its usual queue.</summary>
+    public static void Run(Action<bool, string> check, int first = 1, Factory? menu = null)
+    {
+        factory = menu;
+        (Places.Limit, Places.Extra) = menu == null ? (63, 0) : (menu.UsualLimit + menu.Lines, menu == Factory.Rocket ? Factory.Munitions.UsualLimit + 1 : 0);
+        try { Run(check, first); }
+        finally { (factory, Places.Limit, Places.Extra) = (null, 63, 0); }
+    }
+
+    private static void Run(Action<bool, string> check, int first)
     {
         var played = 0;
         void Report(string name, int count, Func<int, Outcome> make)
@@ -595,13 +732,22 @@ static class Stress
             foreach (var (o, n) in bad.Take(4)) check(false, $"{name}, seed {first + n}: {string.Join("; ", o.Faults)}");
             if (bad.Count > 4) check(false, $"{name}: and {bad.Count - 4} more");
         }
+        if (Environment.GetEnvironmentVariable("ONLY") is { } only)
+        {
+            // One run of one scenario, with its diary.
+            var (_, _, one) = Scenarios.First(s => s.Name.Contains(only));
+            Diary = Console.WriteLine;
+            var outcome = Play(one(first, new Dice(first)), first);
+            Console.WriteLine($"{outcome.Ended?.Message ?? "Finished"} {string.Join("; ", outcome.Faults)}");
+            return;
+        }
         foreach (var (name, runs, make) in Scenarios)
-            Report(name, runs, n => Play(make(first + n, new Dice(first + n)), first + n));
+            if (runs > 0 || factory != null) Report(name, Math.Abs(runs), n => Play(make(first + n, new Dice(first + n)), first + n));
 
         // End one eventful run at each of its driver calls in turn.
         Plan Eventful(int stop) => new()
         {
-            Orders = [new(Item("Hydra 70"), 70), new(Item("PAC-3"), 40)],
+            Orders = [new(Item("Hydra 70"), 70), new(Goods.FirstOrDefault(i => i.Name == "PAC-3") ?? Goods.Last(i => i.Seconds > 0), 40)],
             Trouble = new() { Skips = Skipping(first, 0.2), Dark = [new(12, 30), new(60, 120)], Hidden = [new(40, 45)], StopAt = stop },
         };
         Report("stop at every step", Play(Eventful(int.MaxValue), first).Game.Calls, n => Play(Eventful(n + 1), first));
@@ -611,10 +757,10 @@ static class Stress
         {
             var dice = new Dice(first + n);
             var game = new Game(new Trouble { Dark = Spells(dice, 0, 2, 60, 0, 20), Hidden = Spells(dice, 0, 2, 60, 0, 20), Misread = Flicker(first + n, 0.2, 0.2) },
-                52_092, Backlog(dice), first + n, dice.Of("Rockets", "On screen"), 3600);
-            try { new Assembly(game).Check(); } catch (Halt) { }
+                52_092, Backlog(dice), first + n, dice.Of("Rockets", "On screen"), 3600, factory);
+            try { new Assembly(game, factory).Check(); } catch (Halt) { }
             check(game.Clicks == 0, $"a menu check clicked with seed {first + n}");
         }
-        Console.WriteLine($"Stress done, {played} runs from seed {first}");
+        Console.WriteLine($"Stress done for {factory?.Title ?? "Rocket Works"}, {played} runs from seed {first}");
     }
 }

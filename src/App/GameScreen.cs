@@ -93,7 +93,7 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         }
         throw new Halt(front.StartsWith("RobloxPlayer", StringComparison.OrdinalIgnoreCase)
             ? "Roblox is active but its window keeps changing. Let it settle and retry."
-            : $"Roblox wasn’t in front{(front == "" ? "" : $" ({front} was)")}. Switch to Roblox during the countdown and keep Assembly Control open.", Cause.Focus);
+            : $"Roblox wasn’t in front{(front == "" ? "" : $" ({front} was)")}. Switch to Roblox during the countdown and keep the factory menu open.", Cause.Focus);
     }
 
     private void Check()
@@ -155,8 +155,8 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
         Menu menu;
         try
         {
-            frame = Capture();
-            menu = Menu.Locate(frame, reader);
+            frame = Capture(client);
+            menu = Menu.Locate(frame, reader, shown?.Factory == null ? null : shown.Area);
             frame.Dispose();
         }
         catch (Halt e)
@@ -181,8 +181,23 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
     public Storage? Reread(Menu menu, Func<Storage, bool> accept) => menu.Panel == null ? null : reader.Reread(menu.Panel, menu.Labels, accept);
     public bool Agree(Menu menu, Storage storage) => menu.Panel != null && reader.Agree(menu.Panel, menu.Labels, storage);
 
-    // Only the Roblox client area is copied, and the picture never leaves memory.
-    private SKBitmap Capture()
+    public BuildPlace? Place(Menu menu)
+    {
+        Check();
+        if (menu.Factory == null) return null;
+        int left = (int)Math.Round(menu.Area.X * client.W), top = (int)Math.Round(menu.Area.Y * client.H);
+        var part = new Client(client.X + left, client.Y + top, Math.Min(client.W - left, (int)Math.Round(menu.Area.W * client.W)), Math.Min(client.H - top, (int)Math.Round(menu.Area.H * client.H)));
+        try
+        {
+            using var frame = Capture(part);
+            using var panel = Menu.Scaled(frame, SKRectI.Create(part.W, part.H), (int)Math.Round((double)Menu.Width * part.H / part.W));
+            return FactoryReader.Place(panel, menu.Area);
+        }
+        catch (Halt halt) when (halt.Cause == Cause.Capture) { return null; }
+    }
+
+    // Only the Roblox client area or a part of it is copied, and the picture never leaves memory.
+    private static SKBitmap Capture(Client client)
     {
         var screen = Native.GetDC(0);
         nint memory = 0, dib = 0, old = 0;
@@ -263,8 +278,12 @@ internal sealed unsafe class GameScreen : IMenuDriver, IDisposable
             if (!Near(here)) throw new Halt("The pointer moved away from the target.", Cause.Input);
             Send(0x0002);
             try { Thread.Sleep(hold); }
-            finally { Send(0x0004); }
-            sent();
+            finally
+            {
+                // If the release fails, the press may still have counted.
+                try { Send(0x0004); }
+                finally { sent(); }
+            }
             if (n + 1 < count) Wait(gap);
         }
     }

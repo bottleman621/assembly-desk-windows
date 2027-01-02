@@ -5,10 +5,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AssemblyDesk</RootNamespace>
     <AssemblyName>AssemblyDesk.Core</AssemblyName>
-    <Version>1.8.0</Version>
+    <Version>1.9.8</Version>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="Tests" />
+    <InternalsVisibleTo Include="AssemblyDesk" />
     <!-- The package's own model copy step does not reach projects that reference this one. -->
     <PackageReference Include="RapidOcrNet" Version="4.2.0" GeneratePathProperty="true" ExcludeAssets="build" />
     <PackageReference Include="SkiaSharp" Version="3.119.4" />

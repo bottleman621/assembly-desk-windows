@@ -1,14 +1,14 @@
 ASSEMBLY DESK FOR WINDOWS
 =========================
 
-Type how many of each ammo type you want. Assembly Desk clicks Assemble
-for you in Roblox's Rocket Works menu, and keeps both assembly lines busy
-without going over the 63-item queue limit.
+Type how many of each ammo type you want. Assembly Desk clicks Build for
+you in Roblox's Rocket Factory or Munitions Factory menu, and keeps the
+queue full without going over its limit.
 
 It runs only on your PC. You don't need an account.
 
 BEFORE YOU START
-  - This is a test version (1.8). It hasn't been tried on a Windows PC
+  - This is a test version (1.9.8). It hasn't been tried on a Windows PC
     yet. Start with one cheap item.
   - It spends your in-game cash.
   - Only use it if the game allows macros. Your Roblox account is at risk
@@ -36,10 +36,11 @@ INSTALL
 
 FIRST TEST (spends nothing)
 ---------------------------
-1. In Roblox, open Rocket Works, then Assembly Control.
+1. In Roblox, open the Rocket Factory or the Munitions Factory.
 2. Make the Roblox window large or full screen. The whole menu must show,
-   including its gold top border.
-3. In Assembly Desk, click "Check menu".
+   including its bottom edge.
+3. In Assembly Desk, choose the same building at the top. Then click
+   "Check menu".
 4. Switch to Roblox within 6 seconds.
 5. Go back to Assembly Desk and read the message at the bottom. The queue
    and item it found should match the game.
@@ -55,11 +56,19 @@ PLACE AN ORDER
 5. Don't touch the mouse or keyboard while it works.
 6. If the first order worked, enter your full order.
 
-You can order several types at once, and more than 63 items. The app
-fills the queue, waits while the game builds, then adds more.
+You can order several types at once, and more than the queue holds. The
+app fills the queue, waits while the game builds, then adds more.
 
 Items are made from top to bottom. Use the arrows in "Your order" to
-change that. Sales are fine. The cost shown is at normal prices.
+change that. In the Rocket Factory, ammo that the Munitions Factory also
+makes has extra places in the queue, so it runs alongside the rest.
+
+The queue limit at the top starts at 78 waiting items for the Rocket
+Factory and 39 for the Munitions Factory. Change it after an upgrade in
+the game.
+
+The prices shown are from a 50% off event. If a sale ends, the app goes
+on, but it never pays more than twice the price shown.
 
 
 STOP IT
@@ -77,9 +86,10 @@ happened and what to do next.
     Rejoin the game. Compare storage with the last count the app shows and
     add back what is missing. Items still in the queue may be lost.
 
-"Couldn't detect Rocket Works"
-    Make the Roblox window bigger and show the whole menu. Turn off HDR,
-    Night light and any screen color filter.
+"Couldn't find Rocket Factory"
+    Open the building you chose in the app. Make the Roblox window bigger
+    and show the whole menu. Turn off HDR, Night light and any screen color
+    filter.
 
 "Roblox wasn't in front"
     Switch to Roblox before the 6-second countdown ends.
@@ -87,9 +97,8 @@ happened and what to do next.
 "... would receive the click"
     Another window or overlay is covering the game. Move or close it.
 
-"Can't find ..."
-    Scroll to that item's Assemble button in the game, then start again.
-    The app also stops if the price has changed and it isn't a sale.
+"Couldn't find ..."
+    Select that item in the game yourself, then start again.
 
 "... unverified"
     The app couldn't tell whether some clicks counted. Check your queue

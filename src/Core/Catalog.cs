@@ -101,11 +101,90 @@ public static class Catalog
     ];
 }
 
-/// <summary>Build time for work shared by the game's two assembly lines.</summary>
+/// <summary>How many items the game queues at once, counting the ones being built. The planner shows the waiting
+/// ones only, like the game does. Upgrades raise it, so the user can change it. The planner sets it, and never during a run.</summary>
+public static class Places
+{
+    public const int Least = 5, Most = 199;
+    public static int Limit { get; set; } = 63;
+    /// <summary>The Munitions Factory's own queue. In the Rocket Factory these places come on top of the
+    /// limit, but only for ammo that both factories make.</summary>
+    public static int Extra { get; set; }
+
+    /// <summary>The limit to use for what the user typed, if it makes sense.</summary>
+    public static int? Parse(string? text) =>
+        int.TryParse(text?.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n is >= Least and <= Most ? n : null;
+}
+
+/// <summary>Build time for work shared by the game's assembly lines.</summary>
 public static class BuildTime
 {
-    public static double Estimate(IReadOnlyCollection<Request> orders) => orders.Count == 0 ? 0 :
-        Math.Max(orders.Sum(o => o.Count * o.Item.Seconds) / 2, orders.Max(o => o.Item.Seconds));
+    /// <summary>The lists have the times from before the upgrades in the game. Since January 2027 a normal line takes 70% of that.</summary>
+    public const double Upgrades = 0.7;
+    /// <summary>The Munitions Factory's line is twice as fast.</summary>
+    public const double Fast = 2;
+
+    /// <summary>What the game shows under BUILDS IN. For ammo that both factories make, that is the faster line.</summary>
+    public static double Shown(Ammo item, Factory factory)
+    {
+        var normal = item.Seconds * Upgrades;
+        return Math.Round((factory == Factory.Munitions || factory.Shares(item) ? normal / Fast : normal) * 10, MidpointRounding.AwayFromZero) / 10;
+    }
+
+    /// <summary>Time until the orders and the items that are queued already are built. Plays the two kinds of lines
+    /// with their places in the queue, because ammo in the Munitions Factory's places only gets that one line.
+    /// Without a factory it's the old Rocket Works.</summary>
+    public static double Estimate(IReadOnlyCollection<Request> orders, Factory? factory = null, IReadOnlyCollection<Ammo>? queued = null)
+    {
+        static double Work(IEnumerable<Request> part) => part.Sum(o => o.Count * o.Item.Seconds);
+        queued ??= [];
+        var waiting = queued.Sum(i => i.Seconds);
+        if (factory == null) return Math.Max((waiting + Work(orders)) / 2, orders.Select(o => o.Item.Seconds).DefaultIfEmpty(0).Max());
+        if (factory == Factory.Munitions) return (waiting + Work(orders)) * Upgrades / Fast;
+
+        // A long order is the same all the way, so play the start and the end, and add the middle.
+        var share = Math.Min(1, 2000.0 / Math.Max(orders.Sum(o => o.Count), 1));
+        var played = orders.Select(o => o with { Count = Math.Min(o.Count, Math.Max(1, (int)(o.Count * share))) }).ToList();
+        var rest = orders.Zip(played, (all, some) => all with { Count = all.Count - some.Count }).ToList();
+        var middle = Math.Max(Work(rest) / (factory.Lines + Fast), Work(rest.Where(o => !factory.Shares(o.Item))) / factory.Lines);
+
+        Queue<double> Left(bool shared) => new(played.Where(o => factory.Shares(o.Item) == shared).SelectMany(o => Enumerable.Repeat(o.Item.Seconds, o.Count)));
+        Queue<double> both = Left(true), normal = Left(false);
+        int ownPlaces = Math.Max(Places.Limit, factory.Lines), extraPlaces = Math.Max(Places.Extra, 1);
+        // When each item will be finished, for the normal lines and for the fast one.
+        List<double> own = [], extra = [];
+        var ownLines = new double[factory.Lines];
+        double fastLine = 0, now = 0;
+        var turn = false;
+        void AddExtra(double seconds)
+        {
+            fastLine = Math.Max(fastLine, now) + seconds / Fast;
+            extra.Add(fastLine);
+        }
+        void AddOwn(double seconds)
+        {
+            var line = Array.IndexOf(ownLines, ownLines.Min());
+            ownLines[line] = Math.Max(ownLines[line], now) + seconds;
+            own.Add(ownLines[line]);
+        }
+        foreach (var item in queued) { if (factory.Shares(item) && extra.Count < extraPlaces) AddExtra(item.Seconds); else AddOwn(item.Seconds); }
+        while (true)
+        {
+            while (extra.Count < extraPlaces && both.TryDequeue(out var next)) AddExtra(next);
+            // The rest of the shared ammo takes turns with the other for the normal places.
+            while (own.Count < ownPlaces)
+            {
+                turn = !turn;
+                if (!(turn ? normal : both).TryDequeue(out var next) && !(turn ? both : normal).TryDequeue(out next)) break;
+                AddOwn(next);
+            }
+            if (both.Count + normal.Count == 0 || own.Count + extra.Count == 0) break;
+            now = Math.Min(own.DefaultIfEmpty(double.MaxValue).Min(), extra.DefaultIfEmpty(double.MaxValue).Min());
+            own.RemoveAll(e => e <= now);
+            extra.RemoveAll(e => e <= now);
+        }
+        return (Math.Max(ownLines.Max(), fastLine) + middle) * Upgrades;
+    }
 
     public static string Text(double seconds)
     {

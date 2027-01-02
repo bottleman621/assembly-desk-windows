@@ -62,6 +62,8 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
     public IReadOnlyList<LabelBox> Labels { get; } = labels;
     public Storage? Storage { get; } = storage;
     public Box Area { get; } = area ?? ReferenceArea;
+    /// <summary>What a factory menu shows. Null for the old Rocket Works menu.</summary>
+    public FactoryView? Factory { get; init; }
     /// <summary>The menu at its reference size, or the whole window if no menu was found. The driver that made it disposes it.</summary>
     public SKBitmap? Panel { get; init; }
     private Reading? reading;
@@ -89,43 +91,58 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
         return new Pt(a.X + x / Width * a.W, a.Y + y / Height * a.H);
     }
 
-    // Detect the panel relative to the actual Roblox window, then validate
-    // its title and both division tabs before exposing any target points.
-    public static Menu Locate(SKBitmap screen, Reader reader)
+    /// <summary>Find the menu in a picture of the window. The title and the tabs or categories are checked
+    /// again in every picture, including one cut at the last place, <paramref name="hint"/>.</summary>
+    public static Menu Locate(SKBitmap screen, Reader reader, Box? hint = null)
     {
+        int w = screen.Width, h = screen.Height;
+        Menu? Factory(SKRectI rect)
+        {
+            rect.Intersect(SKRectI.Create(w, h));
+            if (rect.Width < 415 || rect.Height < 288) return null;
+            // The menu is as tall as the window allows, so its shape differs between screens.
+            var panel = Scaled(screen, rect, (int)Math.Round((double)Width * rect.Height / rect.Width));
+            var menu = FactoryReader.Read(panel, reader.Labels(panel), reader, new Box((double)rect.Left / w, (double)rect.Top / h, (double)rect.Width / w, (double)rect.Height / h));
+            if (menu == null) panel.Dispose();
+            return menu;
+        }
+        if (hint is { } last && Factory(SKRectI.Create((int)Math.Round(last.X * w), (int)Math.Round(last.Y * h), (int)Math.Round(last.W * w), (int)Math.Round(last.H * h))) is { } again)
+            return again;
+
         var found = new List<Menu>();
         foreach (var rect in PanelLocator.Candidates(screen))
         {
-            var panel = Scaled(screen, rect);
-            var area = new Box((double)rect.Left / screen.Width, (double)rect.Top / screen.Height,
-                               (double)rect.Width / screen.Width, (double)rect.Height / screen.Height);
+            var panel = Scaled(screen, rect, Height);
+            var area = new Box((double)rect.Left / w, (double)rect.Top / h, (double)rect.Width / w, (double)rect.Height / h);
             var labels = reader.Labels(panel);
             if (!new Menu(labels, null, area).Recognized) { panel.Dispose(); continue; }
             found.Add(Read(panel, labels, reader, area));
         }
         if (found.Count == 1) return found[0];
         foreach (var menu in found) menu.Panel?.Dispose();
-        throw new Halt("Keep one complete Rocket Works menu visible, including its gold top border.", Cause.Menu);
+        if (found.Count == 0 && FactoryLocator.Candidates(FactoryLocator.Joined(reader.Screen(screen)), screen) is [var place] && Factory(place) is { } factory) return factory;
+        throw new Halt("Keep the whole factory menu visible, including the left categories and the bottom edge.", Cause.Menu);
     }
 
     /// <summary>Read a menu that is already at its reference size.</summary>
     public static Menu Read(SKBitmap panel, IReadOnlyList<LabelBox> labels, Reader reader, Box? area = null)
     {
+        if (FactoryReader.Read(panel, labels, reader, area ?? ReferenceArea) is { } factory) return factory;
         var scan = reader.Scan(panel, labels);
         return new Menu(labels, scan.Storage, area) { Panel = panel, Reading = scan with { Menu = true } };
     }
 
-    private static SKBitmap Scaled(SKBitmap screen, SKRectI rect)
+    internal static SKBitmap Scaled(SKBitmap screen, SKRectI rect, int height)
     {
-        var panel = new SKBitmap(Width, Height, SKColorType.Bgra8888, SKAlphaType.Opaque);
+        var panel = new SKBitmap(Width, height, SKColorType.Bgra8888, SKAlphaType.Opaque);
         using var canvas = new SKCanvas(panel);
         using var image = SKImage.FromBitmap(screen);
-        canvas.DrawImage(image, SKRect.Create(rect.Left, rect.Top, rect.Width, rect.Height), SKRect.Create(Width, Height),
+        canvas.DrawImage(image, SKRect.Create(rect.Left, rect.Top, rect.Width, rect.Height), SKRect.Create(Width, height),
                          new SKSamplingOptions(SKCubicResampler.Mitchell));
         return panel;
     }
 
-    public bool Recognized => Tab("Rocket Works / Assembly Control", 397, 76) != null &&
+    public bool Recognized => Factory != null || Tab("Rocket Works / Assembly Control", 397, 76) != null &&
         Tab("Attack Missiles", 301, 289) != null && Tab("Defense Rockets", 830, 289) != null;
 
     private static T? Single<T>(IEnumerable<T> hits) where T : class
@@ -166,7 +183,7 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
     {
         get
         {
-            if (!Recognized || Catalog.Items.Any(i => Button(i) != null)) return null;
+            if (Factory != null || !Recognized || Catalog.Items.Any(i => Button(i) != null)) return null;
             var known = Catalog.Items.Select(i => LabelBox.MakeKey(i.Button)).ToHashSet();
             var extras = new List<Ammo>();
             foreach (var line in Labels.Where(l => l.Box.X > 1020 && l.Box.MidY is > 435 and < 950))
@@ -224,11 +241,15 @@ public sealed partial class Menu(IReadOnlyList<LabelBox> labels, Storage? storag
 
     public Pt? Button(Ammo item)
     {
+        // The Build button makes whatever the right side shows, so the name there has to match.
+        // A lower price is never a reason to stop.
+        if (Factory is { } factory) return factory.Selected == item.Name && factory.Price <= FactoryCatalog.Limit(item) ? factory.Build : null;
         var match = Single(Offers(item).Where(o => Fair(o, item)));
         // Stay below the lettering in case the game draws its own cursor.
         return match == null ? null : Normalize(1312, Math.Min(952, match.Bottom + 7), Area);
     }
 
     /// <summary>The price on the item's button if it isn't one we accept.</summary>
-    public int? OtherPrice(Ammo item) => Offers(item) is [var offer] && !Fair(offer, item) ? offer.Price : null;
+    public int? OtherPrice(Ammo item) => Factory is { } factory ? factory.Selected == item.Name && factory.Price > FactoryCatalog.Limit(item) ? factory.Price : null
+        : Offers(item) is [var offer] && !Fair(offer, item) ? offer.Price : null;
 }

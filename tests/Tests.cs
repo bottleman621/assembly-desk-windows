@@ -4,22 +4,31 @@ using Menu = AssemblyDesk.Menu;
 using Avalonia.Headless;
 using SkiaSharp;
 
-// Tests [frames-folder] [screenshot-folder], or Tests stress [seed]
+// Tests [frames-folder], Tests screens folder, Tests stress [seed] [rocket or munitions], or Tests factory [window width, or 0 for the pictures alone]
 // The frames come from Tools/ExportFrames.swift. No screen or input code runs.
 var failures = new List<string>();
 void Check(bool ok, string what) { if (!ok) failures.Add(what); }
 
 if (args is ["stress", ..])
 {
-    StressTest.Stress.Run(Check, args.Length > 1 ? int.Parse(args[1]) : 1);
+    StressTest.Stress.Run(Check, args.Length > 1 ? int.Parse(args[1]) : 1, Factory.All.FirstOrDefault(f => args.Length > 2 && f.Id == args[2]));
+    return Done();
+}
+if (args is ["screens", var screenshots])
+{
+    Interface.Run(screenshots, Check);
+    return Done();
+}
+if (args is ["factory", ..])
+{
+    if (args.Length > 1) FactoryTests.Pictures(Path.Combine(AppContext.BaseDirectory, "Pictures"), Check, int.Parse(args[1]));
+    else FactoryTests.Run(Check);
     return Done();
 }
 Simulation.Run(Check);
 Console.WriteLine("Simulation done");
 Runs.Run(Check);
 Pictures.Run(Path.Combine(AppContext.BaseDirectory, "Pictures"), Check);
-StressTest.Stress.Run(Check);
-if (args.Length > 1) Interface.Run(args[1], Check);
 if (args.Length > 0) Frames.Run(args[0], Check);
 return Done();
 
@@ -423,7 +432,8 @@ static class Interface
         AppBuilder.Configure<DeskApp>().UseSkia().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false }).WithInterFont().SetupWithoutStarting();
         var folder = Path.Combine(Path.GetTempPath(), "assembly-desk-test-" + Guid.NewGuid().ToString("N"));
         var store = new RunStore(folder);
-        var planner = new Planner(store);
+        var file = Path.Combine(folder, "settings.json");
+        var planner = new Planner(store, file);
         var window = new PlannerWindow(planner);
         window.Show();
         void Shot(string name, Avalonia.Controls.TopLevel? from = null)
@@ -433,15 +443,28 @@ static class Interface
             (from ?? window).CaptureRenderedFrame()!.Save(Path.Combine(output, name + ".png"), new Avalonia.Media.Imaging.PngBitmapEncoderOptions());
         }
         Shot("empty");
-        planner.SetAmount(Catalog.Items[0], "86");
-        planner.SetAmount(Catalog.Items[18], "44");
-        check(planner is { Total: 130, Cost: 78_600, Valid: true }, "order totals");
+        Ammo hydra = Factory.Rocket.Find("Hydra 70")!, cruise = Factory.Rocket.Find("Supersonic Cruise")!, scud = Factory.Rocket.Find("Scud-B")!;
+        check(Places.Limit == 80 && Places.Extra == 40 && planner.QueueLimit == 78, "usual limits");
+        planner.SetAmount(hydra, "86");
+        planner.SetAmount(cruise, "44");
+        check(planner is { Total: 130, Cost: 86 * 150 + 44 * 325_000, Valid: true } && planner.Limit == planner.Cost * 2, "order totals");
         planner.Move(1, -1);
-        check(planner.Order!.Select(o => o.Item).SequenceEqual([Catalog.Items[18], Catalog.Items[0]]), "order not moved");
+        check(planner.Order!.Select(o => o.Item).SequenceEqual([cruise, hydra]), "order not moved");
         Shot("order");
+        // Each building has its own order and limit, and the choice stays after a restart.
+        planner.Use(Factory.Munitions);
+        check(planner.Selected.Count == 0 && Places.Limit == 40 && Places.Extra == 0, "munitions limits");
+        planner.SetAmount(scud, "12");
+        planner.SetLimit(45);
+        Shot("munitions");
+        check(new Planner(store, file) is { QueueLimit: 45 } later && later.Factory == Factory.Munitions && Places.Limit == 46, "settings not kept");
+        planner.Use(Factory.Rocket);
+        check(planner.Total == 130 && planner.QueueLimit == 78 && Places.Extra == 46, "first order not kept");
+        File.WriteAllText(file, "{broken");
+        check(new Planner(store, file) is { QueueLimit: 78 }, "broken settings");
         window.AskToStart();
         Shot("confirm");
-        planner.SetAmount(Catalog.Items[1], "x");
+        planner.SetAmount(scud, "x");
         check(!planner.Valid, "invalid text accepted");
         Runs.Fill(store);
         var debug = new DebugWindow(store, false);
